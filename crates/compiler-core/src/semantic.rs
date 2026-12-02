@@ -1266,6 +1266,7 @@ impl Analyzer {
         }
         match op {
             BinaryOp::And | BinaryOp::Or if left == Type::Bool && right == Type::Bool => Type::Bool,
+            BinaryOp::Add if left == Type::Str && right == Type::Str => Type::Str,
             BinaryOp::Equal | BinaryOp::NotEqual if left == right => Type::Bool,
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual
                 if left == right && numeric(&left) =>

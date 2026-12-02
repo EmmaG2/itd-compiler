@@ -90,6 +90,8 @@ Los campos de objetos se direccionan por su posición dentro de la clase propiet
 
 El emisor etiqueta internamente esos búferes dinámicos y mantiene una referencia por cada home local, parámetro o temporal `str`. Copias, aliases, argumentos y `to_string(str)` retienen la referencia; los retornos transfieren una referencia al llamador; la salida de la función libera sus homes. `print(str)` desetiqueta solamente el puntero dinámico antes de pasarlo por la pila de argumentos variádicos de Darwin, sin tomar ni ceder propiedad. Los estáticos `str` retienen al asignar, liberan su valor previo y se liberan al terminar `main`.
 
+La concatenación `str + str` llama a `_itd_str_concat`, que mide ambos operandos con `strlen`, reserva un bloque nuevo con el mismo formato que `to_string` (contador de referencias seguido de los datos), copia ambos con `memcpy` y devuelve una referencia propia. Los operandos solo se leen: no se retienen ni se liberan. Si `malloc` falla, termina en `_itd_trap`. El helper solo se emite cuando el programa alcanza una concatenación.
+
 Los campos `str` se rechazan para ARM64 (`E7201`): los objetos nativos aún no tienen destrucción, por lo que aceptar una cadena dinámica allí ocultaría una fuga o una liberación insegura. No se liberan literales, booleanos ni punteros prestados.
 
 Los límites de recursos de la VM —instrucciones, profundidad de llamadas, objetos, salida, tiempo y cancelación— forman su sandbox y siguen aplicando al flujo **Ejecutar**. No son límites aplicados al binario Darwin emitido; ese binario usa el runtime nativo y sus traps. El mensaje de trap nativo tiene 20 bytes (`native runtime trap\n`) y el helper solo se emite cuando una ruta alcanzable puede atraparse; no forma parte de cada binario emitido.

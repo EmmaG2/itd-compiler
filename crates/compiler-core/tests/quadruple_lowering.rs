@@ -344,3 +344,18 @@ fn optimizer_folds_constant_comparisons_and_not() {
             .any(|quad| matches!(quad.operation, Operation::Lt { .. } | Operation::Not { .. }))
     );
 }
+
+#[test]
+fn lowers_string_concatenation_to_typed_add() {
+    let result = compile_quadruples(r#"let name := "ana"; print("hola " + name);"#);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let program = result.program.expect("valid quadruples");
+    assert!(validate(&program).is_ok());
+    assert!(program.functions[0].code.iter().any(|quad| matches!(
+        quad.operation,
+        Operation::Add { left, right, result }
+            if left.ty() == ValueType::Str
+                && right.ty() == ValueType::Str
+                && result.ty == ValueType::Str
+    )));
+}

@@ -52,6 +52,7 @@ struct Reachability {
     strings: BTreeSet<usize>,
     statics: BTreeSet<usize>,
     traps: bool,
+    concat: bool,
 }
 
 fn reachability(program: &QuadrupleProgram) -> Reachability {
@@ -60,6 +61,7 @@ fn reachability(program: &QuadrupleProgram) -> Reachability {
     let mut strings = BTreeSet::new();
     let mut statics = BTreeSet::new();
     let mut traps = false;
+    let mut concat = false;
     let mut pending = vec![program.main.0];
     while let Some(id) = pending.pop() {
         for quad in &program.functions[id].code {
@@ -95,6 +97,10 @@ fn reachability(program: &QuadrupleProgram) -> Reachability {
                 Operation::GetStatic { static_, .. } | Operation::SetStatic { static_, .. } => {
                     statics.insert(static_.0);
                 }
+                Operation::Add { result, .. } if result.ty == ValueType::Str => {
+                    traps = true;
+                    concat = true;
+                }
                 Operation::Add { .. }
                 | Operation::Sub { .. }
                 | Operation::Mul { .. }
@@ -121,6 +127,7 @@ fn reachability(program: &QuadrupleProgram) -> Reachability {
         strings,
         statics,
         traps,
+        concat,
     }
 }
 
@@ -320,6 +327,16 @@ impl Emitter<'_> {
         let span = function.code[offset].span;
         use Operation::*;
         match op {
+            Add {
+                left,
+                right,
+                result,
+            } if result.ty == ValueType::Str => {
+                self.x_into(left, layout, "x0");
+                self.x_into(right, layout, "x1");
+                self.output.push_str("\tbl _itd_str_concat\n");
+                self.consume_string_return(layout.temp(*result));
+            }
             Add {
                 left,
                 right,
@@ -1400,6 +1417,9 @@ impl Emitter<'_> {
         }
         if needs.string_release {
             self.output.push_str(".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n_itd_str_release:\n\ttbz x0, #1, 1f\n\tand x9, x0, #-3\n\tldr x0, [x9, #-16]\n\tsubs x0, x0, #1\n\tstr x0, [x9, #-16]\n\tb.ne 1f\n\tsub x0, x9, #16\n\tstp x10, x30, [sp, #-16]!\n\tbl _free\n\tldp x10, x30, [sp], #16\n\tret\n1:\n\tret\n");
+        }
+        if self.reachability.concat {
+            self.output.push_str(".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n_itd_str_concat:\n\tstp x29, x30, [sp, #-16]!\n\tmov x29, sp\n\tsub sp, sp, #48\n\tand x0, x0, #-3\n\tand x1, x1, #-3\n\tstr x0, [sp]\n\tstr x1, [sp, #8]\n\tbl _strlen\n\tstr x0, [sp, #16]\n\tldr x0, [sp, #8]\n\tbl _strlen\n\tstr x0, [sp, #24]\n\tldr x9, [sp, #16]\n\tadd x0, x0, x9\n\tadd x0, x0, #17\n\tbl _malloc\n\tcbz x0, _itd_trap\n\tmov x9, #1\n\tstr x9, [x0]\n\tadd x0, x0, #16\n\tstr x0, [sp, #32]\n\tldr x1, [sp]\n\tldr x2, [sp, #16]\n\tbl _memcpy\n\tldr x0, [sp, #32]\n\tldr x9, [sp, #16]\n\tadd x0, x0, x9\n\tldr x1, [sp, #8]\n\tldr x2, [sp, #24]\n\tadd x2, x2, #1\n\tbl _memcpy\n\tldr x0, [sp, #32]\n\torr x0, x0, #2\n\tadd sp, sp, #48\n\tldp x29, x30, [sp], #16\n\tret\n");
         }
         if needs.trap {
             self.output.push_str(".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n_itd_trap:\n\tmov w0, #2\n\tadrp x1, _itd_trap_message@PAGE\n\tadd x1, x1, _itd_trap_message@PAGEOFF\n\tmov x2, #20\n\tbl _write\n\tmov w0, #1\n\tb _exit\n");

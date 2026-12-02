@@ -604,6 +604,13 @@ fn validate_operations(
                 right,
                 result,
             } if left.ty() == right.ty() && left.ty().is_numeric() && result.ty == left.ty() => {}
+            Operation::Add {
+                left,
+                right,
+                result,
+            } if left.ty() == ValueType::Str
+                && right.ty() == ValueType::Str
+                && result.ty == ValueType::Str => {}
             Operation::Neg { operand, result }
                 if operand.ty().is_numeric() && result.ty == operand.ty() => {}
             Operation::Not { operand, result }

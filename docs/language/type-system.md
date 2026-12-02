@@ -24,3 +24,4 @@ En ejecución, un índice fuera de rango es `E4006`, un tamaño negativo en `[va
 
 `to_string(valor)` acepta `byte`, `short`, `int`, `long` y `decimal` y devuelve `str`. Los enteros se convierten directamente, sin cast a decimal ni pérdida de precisión; los decimales conservan su escala. Por ejemplo, `print(to_string(42));` imprime `42`. Se requiere exactamente un argumento; otros tipos no se aceptan. `print` sigue recibiendo `str`.
 
+`+` entre dos `str` concatena y devuelve un `str` nuevo: `print("total: " + to_string(3));` imprime `total: 3`. No hay conversión implícita: `"n" + 1` es un error `E2004`; usá `to_string`. Los demás operadores aritméticos no aceptan `str`.

@@ -1522,6 +1522,9 @@ impl<'a> Lowerer<'a> {
                 if comparison { ValueType::Bool } else { target },
             ));
         }
+        if op == BinaryOp::Add && left.ty() == ValueType::Str && right.ty() == ValueType::Str {
+            return Some((left, right, ValueType::Str));
+        }
         if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) && left.ty() == right.ty() {
             return Some((left, right, ValueType::Bool));
         }

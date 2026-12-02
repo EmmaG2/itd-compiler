@@ -339,3 +339,11 @@ fn arrays_work_in_fields_functions_nested_stores_and_reserved_len() {
     let result = run("fn len(x: int) -> int { return x; }");
     assert_eq!(result.diagnostics[0].code, "E2001");
 }
+
+#[test]
+fn concatenates_strings() {
+    check(
+        r#"let mut text := "a"; text = text + "b" + "c"; print(text + to_string(1)); print("" + "");"#,
+        "abc1\n\n",
+    );
+}

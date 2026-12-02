@@ -1220,3 +1220,49 @@ fn array_quadruples_use_typed_array_operations() {
     }
     assert!(emit_arm64(&program).is_ok());
 }
+
+#[test]
+fn emitter_concatenates_strings_through_owned_runtime_helper() {
+    let result = compile_arm64(r#"let name := "ana"; print("hola " + name);"#);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let assembly = result.assembly.expect("assembly");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
+
+    assert!(main.contains("bl _itd_str_concat\n\tmov x10, x0"));
+    assert!(assembly.contains("_itd_str_concat:"));
+    assert!(assembly.contains("bl _strlen"));
+    assert!(assembly.contains("bl _memcpy"));
+    assert!(assembly.contains("_itd_trap:"));
+    assert!(assembly.contains("_itd_str_release:"));
+
+    let without = compile_arm64("print(to_string(1));");
+    assert!(
+        !without
+            .assembly
+            .expect("assembly")
+            .contains("_itd_str_concat")
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_concatenates_strings_in_loops_returns_and_empty_operands() {
+    assert_eq!(
+        run_native(
+            r#"
+            fn greet(name: str) -> str { return "hola " + name; }
+            let mut line := "";
+            let mut index := 0;
+            while index < 3 {
+                line = line + to_string(index);
+                index = index + 1;
+            }
+            print(line + "|");
+            print(greet("ana"));
+            let joined := greet("x") + greet("y");
+            print(joined + "");
+            "#,
+        ),
+        "012|hola anahola xhola y"
+    );
+}
