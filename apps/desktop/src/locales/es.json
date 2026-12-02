@@ -35,7 +35,7 @@
   "noBytecode": "Analiza o ejecuta código válido para ver las instrucciones.",
   "bytecodeTruncated": "Bytecode limitado a 20,000 instrucciones",
   "generateArm64": "Generar ARM64",
-  "nativeInspection": "Cuádruplos y ARM64",
+  "nativeInspection": "ARM64",
   "noQuadruples": "Genera ARM64 para ver los cuádruplos tipados.",
   "quadruplesTruncated": "Cuádruplos limitados a 20,000 filas",
   "quadrupleOperation": "Op",
@@ -102,5 +102,9 @@
   "stackCurrent": "Pila actual",
   "stackEmpty": "Pila vacía",
   "stackTruncated": "Traza limitada a 4,096 eventos. El análisis continúa; este prefijo puede terminar con atributos pendientes.",
-  "stackError": "Esta operación contiene un error semántico. Consulta los diagnósticos."
+  "stackError": "Esta operación contiene un error semántico. Consulta los diagnósticos.",
+  "generating": "Generando ARM64",
+  "programOutput": "Programa",
+  "errorSeverity": "Error",
+  "warningSeverity": "Advertencia"
 }
