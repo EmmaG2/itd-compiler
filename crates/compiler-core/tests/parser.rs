@@ -81,3 +81,41 @@ fn parses_postfix_chains_and_recovers_at_next_declaration() {
     assert_eq!(diagnostic.labels[0].span.start, 20);
     assert!(diagnostic.message.contains("`)`"));
 }
+
+#[test]
+fn parses_array_literals_repeats_types_and_each() {
+    let ExprKind::ArrayLiteral { elements } = first_initializer("let a := [1, 2, 3,];").kind else {
+        panic!("expected array literal")
+    };
+    assert_eq!(elements.len(), 3);
+    assert!(matches!(
+        first_initializer("let a := [0; 4];").kind,
+        ExprKind::ArrayRepeat { .. }
+    ));
+    assert!(matches!(
+        first_initializer("let a := [[1], [2]][1][0];").kind,
+        ExprKind::Index { .. }
+    ));
+    let result = parse_source("let a: [[int]] := [[1]]; each v in a { break; }");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let Item::Decl(Decl::Variable(declaration)) = &result.program.items[0] else {
+        panic!("expected variable")
+    };
+    assert_eq!(declaration.annotation.as_ref().unwrap().name, "[[int]]");
+    assert!(matches!(
+        &result.program.items[1],
+        Item::Stmt(Stmt::Each { name, .. }) if name == "v"
+    ));
+}
+
+#[test]
+fn reports_malformed_array_syntax() {
+    for source in [
+        "let a := [1, 2;",
+        "let a := [;3];",
+        "let a: [int := [1];",
+        "each in a { }",
+    ] {
+        assert!(!parse_source(source).diagnostics.is_empty(), "{source}");
+    }
+}

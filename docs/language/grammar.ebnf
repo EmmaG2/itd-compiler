@@ -11,7 +11,7 @@ variable_decl = ( "let" , [ "mut" ] | "const" ) , identifier , [ ":" , type ]
 function_decl = [ visibility ] , [ "static" ] , "fn" , identifier , "("
               , [ parameter , { "," , parameter } ] , ")" , [ "->" , type ] , block ;
 parameter     = identifier , ":" , type ;
-type          = path ;
+type          = path | "[" , type , "]" ;
 
 class_decl    = "class" , identifier , [ ":" , type , { "," , type } ] , "{" , { class_member } , "}" ;
 class_member  = field_decl | function_decl | constructor_decl ;
@@ -47,4 +47,6 @@ cast          = postfix , { "as" , type } ;
 postfix       = primary , { "(" , [ expression , { "," , expression } ] , ")"
               | "." , identifier | "[" , expression , "]" } ;
 primary       = number | string | char | "true" | "false" | "this" | identifier
-              | "(" , expression , ")" ;
+              | "(" , expression , ")" | array_literal ;
+array_literal = "[" , expression , { "," , expression } , [ "," ] , "]"
+              | "[" , expression , ";" , expression , "]" ;

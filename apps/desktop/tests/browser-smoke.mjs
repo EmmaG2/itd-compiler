@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 
 export default async function smoke(page) {
+  async function assertStackTabLayout() {
+    await page.getByRole('tab', { name: 'Pila semántica', exact: true }).click()
+    const tabs = await page
+      .getByRole('tablist', { name: 'Resultados del análisis', exact: true })
+      .boundingBox()
+    const content = await page
+      .getByRole('tabpanel', { name: 'Pila semántica', exact: true })
+      .boundingBox()
+    assert(
+      tabs && content && tabs.y + tabs.height <= content.y,
+      'Wrapped tabs must not overlap the inspector',
+    )
+  }
+
   await page.addInitScript(() => {
     window.isTauri = true
     window.__calls = []
@@ -9,7 +23,7 @@ export default async function smoke(page) {
       truncated: false,
       nodes: [
         {
-          id: 'ast-0',
+          id: 'program',
           parentId: null,
           relation: null,
           kind: 'Program',
@@ -17,55 +31,116 @@ export default async function smoke(page) {
           location: null,
         },
         {
-          id: 'ast-1',
-          parentId: 'ast-0',
+          id: 'count',
+          parentId: 'program',
           relation: 'item',
           kind: 'Variable',
-          label: 'amount',
+          label: 'count',
           location,
         },
         {
-          id: 'ast-2',
-          parentId: 'ast-1',
+          id: 'two',
+          parentId: 'count',
+          relation: 'initializer',
+          kind: 'Literal',
+          label: '2',
+          location,
+        },
+        {
+          id: 'total',
+          parentId: 'program',
+          relation: 'item',
+          kind: 'Variable',
+          label: 'total',
+          location,
+        },
+        {
+          id: 'sum',
+          parentId: 'total',
           relation: 'initializer',
           kind: 'Binary',
           label: 'Add',
           location,
         },
         {
-          id: 'ast-3',
-          parentId: 'ast-2',
+          id: 'name',
+          parentId: 'sum',
           relation: 'left',
-          kind: 'Literal',
-          label: '0.1dec',
+          kind: 'Name',
+          label: 'count',
           location,
         },
         {
-          id: 'ast-4',
-          parentId: 'ast-2',
-          relation: 'right',
-          kind: 'Binary',
-          label: 'Multiply',
-          location,
-        },
-        {
-          id: 'ast-5',
-          parentId: 'ast-4',
-          relation: 'left',
-          kind: 'Literal',
-          label: '0.2dec',
-          location,
-        },
-        {
-          id: 'ast-6',
-          parentId: 'ast-4',
+          id: 'decimal',
+          parentId: 'sum',
           relation: 'right',
           kind: 'Literal',
-          label: '0.3dec',
+          label: '0.5dec',
           location,
         },
       ],
     }
+    const semanticAst = {
+      ...ast,
+      partial: false,
+      nodes: ast.nodes.map((node) => ({
+        ...node,
+        parentId: node.id === 'name' ? 'conversion' : node.parentId,
+        semantic: ['sum', 'decimal'].includes(node.id)
+          ? { inferredType: 'Decimal', sourceType: null, symbol: null }
+          : ['name', 'two'].includes(node.id)
+            ? {
+                inferredType: 'Int',
+                sourceType: null,
+                symbol: node.id === 'name' ? { id: 7, name: 'count' } : null,
+              }
+            : null,
+      })),
+    }
+    semanticAst.nodes.push({
+      id: 'conversion',
+      parentId: 'sum',
+      relation: 'left',
+      kind: 'Coercion',
+      label: 'Int → Decimal',
+      location,
+      semantic: { inferredType: 'Decimal', sourceType: 'Int', symbol: null },
+    })
+    const attribute = (expression) => ({
+      expression,
+      typeLabel: 'int',
+      location,
+    })
+    const stackEvent = (
+      kind,
+      expression,
+      depthBefore,
+      depthAfter,
+      popCount,
+      pushed,
+    ) => ({
+      kind,
+      expression,
+      location,
+      rule: kind === 'reduce' ? 'binary' : kind,
+      depthBefore,
+      depthAfter,
+      popCount,
+      pushed,
+      conversionType: null,
+    })
+    const semanticStack = {
+      truncated: false,
+      events: [
+        stackEvent('push', 0, 0, 1, 0, attribute(0)),
+        stackEvent('push', 1, 1, 2, 0, attribute(1)),
+        stackEvent('consume', 1, 2, 1, 1, null),
+        stackEvent('consume', 0, 1, 0, 1, null),
+        stackEvent('reduce', 2, 0, 1, 0, attribute(2)),
+        stackEvent('consume', 2, 1, 0, 1, null),
+      ],
+    }
+    window.__semanticMode = 'valid'
     const bytecode = {
       truncated: false,
       rows: [
@@ -81,7 +156,52 @@ export default async function smoke(page) {
       invoke: async (command, args) => {
         window.__calls.push({ command, args })
         if (command === 'analyze_source')
-          return { diagnostics: [], tokens: [], symbols: [], ast, bytecode }
+          return {
+            diagnostics: [],
+            tokens: [],
+            symbols: [],
+            semanticStack:
+              window.__semanticMode === 'unavailable'
+                ? null
+                : {
+                    ...semanticStack,
+                    truncated: window.__semanticMode === 'partial',
+                  },
+            ast,
+            bytecode,
+            semanticAst:
+              window.__semanticMode === 'unavailable'
+                ? null
+                : {
+                    ...semanticAst,
+                    partial: window.__semanticMode === 'partial',
+                    truncated: window.__semanticMode === 'partial',
+                    nodes:
+                      window.__semanticMode === 'partial'
+                        ? semanticAst.nodes.map((node) =>
+                            node.id === 'name'
+                              ? {
+                                  ...node,
+                                  semantic: {
+                                    inferredType: null,
+                                    sourceType: null,
+                                    symbol: null,
+                                  },
+                                }
+                              : node.id === 'sum'
+                                ? {
+                                    ...node,
+                                    semantic: {
+                                      inferredType: 'Error',
+                                      sourceType: null,
+                                      symbol: null,
+                                    },
+                                  }
+                                : node,
+                          )
+                        : semanticAst.nodes,
+                  },
+          }
         if (command === 'run_source') {
           if (window.__delayRun)
             await new Promise((resolve) => {
@@ -89,8 +209,6 @@ export default async function smoke(page) {
             })
           return { output: '0.16\n', diagnostics: [], bytecode }
         }
-        if (command === 'run_project')
-          return { output: '25.50\n', diagnostics: [], bytecode }
         if (command === 'cancel_run') {
           window.__finishRun?.()
           return
@@ -101,6 +219,25 @@ export default async function smoke(page) {
   })
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('http://127.0.0.1:1420')
+  assert.equal(await page.locator('header').count(), 0)
+  assert.equal(await page.getByText('Listo', { exact: true }).count(), 0)
+  assert.equal(await page.getByLabel('Módulo inicial').count(), 0)
+  for (const name of [
+    'Abrir proyecto',
+    'Analizar proyecto',
+    'Ejecutar proyecto',
+  ]) {
+    assert.equal(
+      await page.getByRole('button', { name, exact: true }).count(),
+      0,
+    )
+  }
+  for (const name of ['Analizar', 'Ejecutar', 'Detener']) {
+    assert.equal(
+      await page.getByRole('button', { name, exact: true }).count(),
+      1,
+    )
+  }
   await page
     .getByRole('combobox', { name: 'Ejemplos', exact: true })
     .selectOption('bank-account')
@@ -118,10 +255,48 @@ export default async function smoke(page) {
       'class BankAccount',
     ),
   )
+  await page.getByRole('tab', { name: 'Pila semántica', exact: true }).click()
+  await page.getByText('Paso 0 / 6', { exact: true }).waitFor()
+  await assertStackTabLayout()
+  await page
+    .getByRole('button', { name: 'Paso siguiente', exact: true })
+    .click()
+  await page.getByText('Paso 1 / 6', { exact: true }).waitFor()
+  await page.getByRole('list', { name: 'Pila actual', exact: true }).waitFor()
+  await page
+    .getByRole('button', { name: 'Ver código · 1:1', exact: true })
+    .click()
+  assert.equal(
+    await page
+      .locator('.cm-content')
+      .evaluate((editor) => editor.contains(document.activeElement)),
+    true,
+  )
+  await page.getByRole('button', { name: 'Ir al final', exact: true }).click()
+  await page.getByText('Pila vacía', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Paso anterior', exact: true }).click()
+  await page.getByRole('list', { name: 'Pila actual', exact: true }).waitFor()
+  await page
+    .getByText('Atributos consumidos: int (#0), int (#1)', { exact: true })
+    .waitFor()
+  await page.getByText('Resultado: int (#2)', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page.getByText('Paso 0 / 6', { exact: true }).waitFor()
   await page.getByRole('tab', { name: 'AST', exact: true }).click()
-  await page.getByRole('button', { name: 'Ampliar AST', exact: true }).click()
+  const treeBounds = await page
+    .getByRole('tabpanel', { name: 'AST', exact: true })
+    .boundingBox()
+  assert(treeBounds.height >= 360)
+  await page
+    .getByRole('tabpanel', { name: 'Sintáctico', exact: true })
+    .locator('.ast-node')
+    .first()
+    .waitFor()
+  await page
+    .getByRole('button', { name: 'Ampliar árbol sintáctico', exact: true })
+    .click()
   const dialog = page.getByRole('dialog', {
-    name: 'Grafo AST · pantalla completa',
+    name: 'Árbol sintáctico · pantalla completa',
   })
   await dialog.waitFor({ state: 'visible' })
   await dialog.getByRole('button', { name: 'Acercar', exact: true }).waitFor()
@@ -145,10 +320,66 @@ export default async function smoke(page) {
   await dialog.waitFor({ state: 'hidden' })
   assert.equal(
     await page
-      .getByRole('button', { name: 'Ampliar AST', exact: true })
+      .getByRole('button', { name: 'Ampliar árbol sintáctico', exact: true })
       .evaluate((button) => document.activeElement === button),
     true,
   )
+  assert.equal(
+    await page
+      .getByRole('tab', { name: 'Sintáctico', exact: true })
+      .getAttribute('aria-selected'),
+    'true',
+  )
+  await page.getByRole('tab', { name: 'Semántico', exact: true }).click()
+  await page
+    .getByRole('button', { name: 'Ampliar árbol semántico', exact: true })
+    .click()
+  const semanticDialog = page.getByRole('dialog', {
+    name: 'Árbol semántico · pantalla completa',
+  })
+  await semanticDialog.waitFor({ state: 'visible' })
+  await semanticDialog
+    .getByText('Tipo: Decimal', { exact: true })
+    .first()
+    .waitFor()
+  await semanticDialog
+    .getByText('Conversión: Int → Decimal', { exact: true })
+    .waitFor()
+  await semanticDialog
+    .getByText('Símbolo: count (#7)', { exact: true })
+    .waitFor()
+  await page.keyboard.press('Escape')
+  await page.evaluate(() => {
+    window.__semanticMode = 'partial'
+  })
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page
+    .getByText(
+      'Análisis semántico con errores: se muestra la información disponible.',
+      { exact: true },
+    )
+    .first()
+    .waitFor()
+  await page.getByText('Tipo: no resuelto', { exact: true }).waitFor()
+  await page.getByText('Tipo: Error', { exact: true }).waitFor()
+  await page
+    .getByText('Árbol semántico limitado a 2,000 nodos', { exact: true })
+    .first()
+    .waitFor()
+  await page.evaluate(() => {
+    window.__semanticMode = 'unavailable'
+  })
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
+  await page
+    .getByText(
+      'Sin árbol semántico. Analiza código sin errores léxicos o sintácticos.',
+      { exact: true },
+    )
+    .waitFor()
+  await page.evaluate(() => {
+    window.__semanticMode = 'valid'
+  })
+  await page.getByRole('button', { name: 'Analizar', exact: true }).click()
   await page.getByRole('tab', { name: 'Bytecode', exact: true }).click()
   await page.getByRole('button', { name: /Binary\(Multiply\)/ }).click()
   assert.equal(
@@ -160,6 +391,23 @@ export default async function smoke(page) {
 
   const editor = page.locator('.cm-content')
   await editor.fill('let changed := 1;')
+  await page.getByRole('tab', { name: 'Pila semántica', exact: true }).click()
+  await page
+    .getByText(
+      'Sin traza semántica. Analiza el código del editor sin errores léxicos o sintácticos.',
+      { exact: true },
+    )
+    .waitFor()
+  await page.getByRole('tab', { name: 'AST', exact: true }).click()
+  await page.getByRole('tab', { name: 'Semántico', exact: true }).click()
+  await page
+    .getByText(
+      'Sin árbol semántico. Analiza código sin errores léxicos o sintácticos.',
+      { exact: true },
+    )
+    .waitFor()
+  await page.getByRole('tab', { name: 'Sintáctico', exact: true }).click()
+  await page.getByText('Sin AST', { exact: true }).waitFor()
   await page
     .getByRole('combobox', { name: 'Ejemplos', exact: true })
     .selectOption('expressions')
@@ -207,7 +455,23 @@ export default async function smoke(page) {
   await page.getByRole('button', { name: 'Analizar', exact: true }).click()
   await page.getByRole('tab', { name: 'AST', exact: true }).click()
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole('button', { name: 'Ampliar AST', exact: true }).click()
+  assert.equal(await page.locator('header').count(), 0)
+  assert.equal(await page.getByLabel('Módulo inicial').count(), 0)
+  for (const name of [
+    'Abrir proyecto',
+    'Analizar proyecto',
+    'Ejecutar proyecto',
+  ]) {
+    assert.equal(
+      await page.getByRole('button', { name, exact: true }).count(),
+      0,
+    )
+  }
+  await assertStackTabLayout()
+  await page.getByRole('tab', { name: 'AST', exact: true }).click()
+  await page
+    .getByRole('button', { name: 'Ampliar árbol sintáctico', exact: true })
+    .click()
   await dialog.waitFor({ state: 'visible' })
   assert.equal((await dialog.boundingBox()).width, 390)
   assert.equal(
@@ -221,6 +485,11 @@ export default async function smoke(page) {
     .click()
   return {
     passed: [
+      'redundant header and project controls absent at desktop and mobile widths',
+      'semantic stack replay, navigation, reset and invalidation',
+      'two trees and semantic metadata',
+      'partial and unavailable semantics',
+      'both trees invalidated',
       'catalog',
       'source sync',
       'fullscreen',

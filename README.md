@@ -46,6 +46,7 @@ Ejecuta todas las tareas mediante `make` desde la raíz del repositorio.
 | `make compile`          | Comprobar tipos y compilar el frontend.                                     |
 | `make test`             | Ejecutar todas las pruebas del compilador y del frontend.                   |
 | `make test-core`        | Probar el compilador y comparar la VM con el intérprete de referencia.      |
+| `make test-arm64`       | Ejecutar las pruebas nativas ARM64 ignoradas (solo Apple Silicon).          |
 | `make test-ui`          | Ejecutar las pruebas unitarias del frontend.                                |
 | `make benchmark`        | Comparar el rendimiento de la VM y el intérprete de referencia.             |
 | `make lint`             | Ejecutar el análisis estático y la comprobación de tipos.                   |
@@ -69,8 +70,12 @@ Los ejemplos de sintaxis están en [`docs/language/examples`](docs/language/exam
 
 ## Ejemplos e inspección
 
-El catálogo de la app carga diez programas con salida esperada: algoritmos, cuentas, inventario, composición y traits. Los archivos viven en `docs/language/examples`; la carpeta `invoice` demuestra ejecución entre módulos.
+El catálogo de la app carga doce programas con salida esperada: algoritmos, cuentas, inventario, composición y traits. Los archivos viven en `docs/language/examples`; la carpeta `invoice` demuestra ejecución entre módulos.
 
-**Analizar** muestra AST y bytecode; **Ejecutar** usa la VM de pila. **Ampliar AST** abre el grafo a pantalla completa, con controles adaptados al tema oscuro. **Analizar proyecto** y **Ejecutar proyecto** son acciones distintas.
+**Analizar** muestra AST y bytecode; **Ejecutar** usa la VM de pila. El apartado **AST** ofrece dos pestañas: **Sintáctico** (estructura del programa) y **Semántico** (estructura con tipos, símbolos resueltos y nodos de conversión implícita). Ambos árboles permiten ampliar la vista y seleccionar nodos para navegar al código.
 
-Detalles: [bytecode y API](docs/language/bytecode.md), [benchmark](docs/language/performance.md) y [verificación de la interfaz](apps/desktop/tests/README.md).
+Para comparar los árboles, analiza `let count := 2; let total := count + 0.5dec;`: el semántico muestra la conversión `Int → Decimal` y la resolución de `count`. Esta vista combina la estructura sintáctica con el análisis semántico, sin crear un tercer árbol. Los errores semánticos permiten una vista parcial; los errores léxicos o sintácticos dejan la vista semántica no disponible. Editar o cargar otra fuente limpia ambos resultados.
+
+**Pila semántica** permite recorrer los atributos y reducciones reales del análisis: muestra la pila, los operandos consumidos, conversiones y ubicaciones. Es una inspección de tipos sobre el AST, distinta de la pila de ámbitos y de la VM. La captura está limitada a 4096 eventos sin detener el análisis. Consulte la [guía y demostración de la pila semántica](docs/language/semantic-stack.md).
+
+Detalles: [bytecode y API](docs/language/bytecode.md), [cuádruplos](CUADRUPLOS.md), [backend Darwin ARM64](docs/language/arm64.md), [benchmark](docs/language/performance.md) y [verificación de la interfaz](apps/desktop/tests/README.md).

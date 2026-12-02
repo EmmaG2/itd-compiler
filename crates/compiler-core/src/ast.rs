@@ -123,6 +123,7 @@ pub struct Parameter {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeName {
+    /// Array types are spelled `[T]` and keep that spelling as their name.
     pub name: String,
     pub span: Span,
 }
@@ -159,6 +160,13 @@ pub enum Stmt {
         expression: Expr,
         span: Span,
     },
+    Each {
+        name: String,
+        name_span: Span,
+        iterable: Expr,
+        body: Box<Stmt>,
+        span: Span,
+    },
 }
 
 impl Stmt {
@@ -172,7 +180,8 @@ impl Stmt {
             | Self::Break { span }
             | Self::Continue { span }
             | Self::Return { span, .. }
-            | Self::Expression { span, .. } => *span,
+            | Self::Expression { span, .. }
+            | Self::Each { span, .. } => *span,
         }
     }
 }
@@ -216,6 +225,13 @@ pub enum ExprKind {
     Cast {
         expression: Box<Expr>,
         type_name: TypeName,
+    },
+    ArrayLiteral {
+        elements: Vec<Expr>,
+    },
+    ArrayRepeat {
+        value: Box<Expr>,
+        count: Box<Expr>,
     },
 }
 

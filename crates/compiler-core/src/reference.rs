@@ -47,6 +47,7 @@ struct Interpreter<'a> {
     functions: HashMap<SymbolId, &'a FunctionDecl>,
     classes: HashMap<String, &'a ClassDecl>,
     heap: Vec<Object>,
+    arrays: Vec<Vec<Value>>,
     static_fields: HashMap<(String, String), Value>,
     output: String,
     diagnostics: Vec<Diagnostic>,
@@ -90,6 +91,7 @@ impl<'a> Interpreter<'a> {
             functions,
             classes,
             heap: Vec::new(),
+            arrays: Vec::new(),
             static_fields: HashMap::new(),
             output: String::new(),
             diagnostics: Vec::new(),
@@ -168,6 +170,48 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Flow::Next)
             }
+            Stmt::Each {
+                name,
+                name_span,
+                iterable,
+                body,
+                ..
+            } => {
+                let Value::Array(handle) = self.expression(iterable)? else {
+                    return Err(error("E4000", "el valor no es un arreglo", iterable.span));
+                };
+                let Some(symbol) = self
+                    .semantic
+                    .symbols
+                    .iter()
+                    .find(|symbol| symbol.name == *name && symbol.declaration_span == *name_span)
+                    .map(|symbol| symbol.id)
+                else {
+                    return Err(error(
+                        "E4000",
+                        "variable sin resolución semántica",
+                        *name_span,
+                    ));
+                };
+                let mut index = 0;
+                let mut result = Ok(Flow::Next);
+                while index < self.arrays[handle].len() {
+                    let element = self.arrays[handle][index].clone();
+                    self.scopes.push(HashMap::from([(symbol, element)]));
+                    let flow = self.statement(body);
+                    self.scopes.pop();
+                    match flow {
+                        Ok(Flow::Break) => break,
+                        Ok(Flow::Continue | Flow::Next) => {}
+                        other => {
+                            result = other;
+                            break;
+                        }
+                    }
+                    index += 1;
+                }
+                result
+            }
             Stmt::Break { .. } => Ok(Flow::Break),
             Stmt::Continue { .. } => Ok(Flow::Continue),
             Stmt::Return { value, .. } => Ok(Flow::Return(
@@ -244,6 +288,13 @@ impl<'a> Interpreter<'a> {
                     self.set_member(receiver, name, value.clone(), target.span)?;
                     return Ok(value);
                 }
+                if let ExprKind::Index { object, index } = &target.kind {
+                    let array = self.expression(object)?;
+                    let index = self.expression(index)?;
+                    let (handle, position) = self.element_slot(array, index, target.span)?;
+                    self.arrays[handle][position] = value.clone();
+                    return Ok(value);
+                }
                 let id = self.resolution(target)?;
                 let Some(slot) = self
                     .scopes
@@ -274,12 +325,34 @@ impl<'a> Interpreter<'a> {
                 let receiver = self.expression(object)?;
                 self.get_member(receiver, name, expression.span)?
             }
-            ExprKind::Index { .. } => {
-                return Err(error(
-                    "E4000",
-                    "expresión no ejecutable todavía",
-                    expression.span,
-                ));
+            ExprKind::Index { object, index } => {
+                let array = self.expression(object)?;
+                let index = self.expression(index)?;
+                let (handle, position) = self.element_slot(array, index, expression.span)?;
+                self.arrays[handle][position].clone()
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                let values = elements
+                    .iter()
+                    .map(|element| self.expression(element))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.new_array(values, expression.span)?
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                let value = self.expression(value)?;
+                let Value::Int(count) = self.expression(count)? else {
+                    return Err(error("E4000", "el tamaño no es int", expression.span));
+                };
+                let count = usize::try_from(count)
+                    .map_err(|_| error("E4007", "tamaño de arreglo negativo", expression.span))?;
+                if count > self.limits.array_length {
+                    return Err(error(
+                        "E5005",
+                        "límite de longitud de arreglo excedido",
+                        expression.span,
+                    ));
+                }
+                self.new_array(vec![value; count], expression.span)?
             }
         };
         if let Some(target) = self.semantic.coercions.get(&expression.id) {
@@ -291,6 +364,46 @@ impl<'a> Interpreter<'a> {
             return cast(value, target, expression.span);
         }
         Ok(value)
+    }
+
+    fn reserve_object(&self, span: Span) -> Result<(), Diagnostic> {
+        if self.heap.len() + self.arrays.len() >= self.limits.heap_objects {
+            return Err(error("E5005", "límite de objetos excedido", span));
+        }
+        Ok(())
+    }
+
+    fn new_array(&mut self, values: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        self.reserve_object(span)?;
+        if values.len() > self.limits.array_length {
+            return Err(error(
+                "E5005",
+                "límite de longitud de arreglo excedido",
+                span,
+            ));
+        }
+        self.arrays.push(values);
+        Ok(Value::Array(self.arrays.len() - 1))
+    }
+
+    fn element_slot(
+        &self,
+        array: Value,
+        index: Value,
+        span: Span,
+    ) -> Result<(usize, usize), Diagnostic> {
+        let (Value::Array(handle), Value::Int(index)) = (array, index) else {
+            return Err(error("E4000", "indexación inválida", span));
+        };
+        let length = self
+            .arrays
+            .get(handle)
+            .ok_or_else(|| error("E4000", "arreglo inválido", span))?
+            .len();
+        match usize::try_from(index) {
+            Ok(position) if position < length => Ok((handle, position)),
+            _ => Err(error("E4006", "índice fuera de rango", span)),
+        }
     }
 
     fn value(&self, expression: &Expr) -> Result<Value, Diagnostic> {
@@ -330,6 +443,17 @@ impl<'a> Interpreter<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         if let Type::ClassObject(class) = &self.semantic.symbols[id.0].ty {
             return self.construct(class.clone(), values, span);
+        }
+        if name == "len" && !self.functions.contains_key(&id) {
+            let Some(Value::Array(handle)) = values.first() else {
+                return Err(error("E4000", "el valor no es un arreglo", span));
+            };
+            let length = self
+                .arrays
+                .get(*handle)
+                .ok_or_else(|| error("E4000", "arreglo inválido", span))?
+                .len();
+            return Ok(Value::Int(length as i64));
         }
         if !self.functions.contains_key(&id) {
             return builtin(
@@ -397,9 +521,7 @@ impl<'a> Interpreter<'a> {
         arguments: Vec<Value>,
         span: Span,
     ) -> Result<Value, Diagnostic> {
-        if self.heap.len() >= self.limits.heap_objects {
-            return Err(error("E5005", "límite de objetos excedido", span));
-        }
+        self.reserve_object(span)?;
         let Some(class) = self.classes.get(&class_name).copied() else {
             return Err(error("E4000", "clase no disponible", span));
         };

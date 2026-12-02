@@ -12,9 +12,12 @@ El motor predeterminado ejecuta instrucciones escalares en una pila; no reconstr
 | Operaciones        | `Unary`, `Binary`, `Cast`                                                        |
 | Flujo              | `Jump`, `JumpIfFalse`, `JumpIfTrue`, `Return`, `Halt`                            |
 | Llamadas y objetos | `Call`, `BindMethod`, `GetField`, `SetField`, `GetStatic`, `SetStatic`           |
+| Arreglos           | `NewArray(n)`, `RepeatArray`, `GetIndex`, `SetIndex`, `ArrayLen`                 |
 | Errores diferidos  | `Trap`                                                                           |
 
 `Call` consume el invocable y sus argumentos. Un constructor crea el objeto y ejecuta sus inicializadores y cuerpo; devuelve la instancia. Los marcos de llamada mantienen locales y base de pila independientes. La inicialización de módulos ocurre una vez, antes de sus dependientes, en el orden de imports declarado.
+
+`NewArray(n)` consume `n` valores; `RepeatArray` consume valor y tamaño; `GetIndex` consume arreglo e índice; `SetIndex` consume valor, arreglo e índice y deja el valor (como `SetField`); `ArrayLen` consume el arreglo. Un índice fuera de rango produce `E4006`, un tamaño negativo `E4007`. `each` se compila con dos locales ocultos (arreglo e índice) y `continue` salta al incremento del índice, no a la condición.
 
 `and` y `or` usan saltos: cada operando se evalúa como máximo una vez. La aritmética y los casts reutilizan operaciones checked; los decimales nunca pasan por `f64`. Un literal fuera de rango genera `Trap` en su posición: una rama que no se ejecuta no falla, y se conserva cualquier salida anterior al error.
 
@@ -22,7 +25,7 @@ El motor predeterminado ejecuta instrucciones escalares en una pila; no reconstr
 
 Antes de ejecutar se verifican referencias, índices, aridad de metadata, spans, saltos y alturas de pila en los puntos de unión. Las lecturas no inicializadas, receptores inválidos y aridades incorrectas también se comprueban durante la ejecución. Cada función admite como máximo 65,536 posiciones locales; las cantidades declaradas de globals y campos están acotadas por el tamaño del programa compilado.
 
-`RuntimeLimits` conserva cancelación, presupuesto de instrucciones, profundidad de llamadas, objetos, salida y tiempo. El presupuesto ahora cuenta instrucciones de bytecode, no visitas al AST: los valores usados por el intérprete de referencia no son directamente comparables. No se exige que ambos motores fallen exactamente en el mismo punto al agotar ese presupuesto.
+`RuntimeLimits` conserva cancelación, presupuesto de instrucciones, profundidad de llamadas, objetos, longitud de arreglos, salida y tiempo. El presupuesto ahora cuenta instrucciones de bytecode, no visitas al AST: los valores usados por el intérprete de referencia no son directamente comparables. No se exige que ambos motores fallen exactamente en el mismo punto al agotar ese presupuesto.
 
 ## APIs
 

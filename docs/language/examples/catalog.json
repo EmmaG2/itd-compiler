@@ -48,5 +48,15 @@
     "id": "instance-counter",
     "title": "Contador de instancias",
     "description": "Estado estático compartido e identidad por referencia."
+  },
+  {
+    "id": "arrays",
+    "title": "Arreglos",
+    "description": "Arreglos de tamaño fijo con literales, índices, len, each y asignación por posición: suma, máximo, ordenamiento burbuja y conteo por residuo."
+  },
+  {
+    "id": "array-basics",
+    "title": "Arreglos básicos",
+    "description": "Crear un arreglo, cambiar un elemento, sumarlo con each y consultar len."
   }
 ]

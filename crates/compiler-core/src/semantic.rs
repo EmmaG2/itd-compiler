@@ -1,11 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
+pub use crate::semantic_stack::{
+    MAX_TRACE_EVENTS, SemanticTrace, SemanticTraceEvent, TraceAttribute, TraceEventKind,
+};
+
 use crate::{
     ast::{
         BinaryOp, ClassDecl, ClassMember, Decl, Expr, ExprId, ExprKind, FunctionDecl, Item,
         Literal, MethodDecl, Program, Stmt, TraitDecl, TypeName, UnaryOp, VariableDecl, Visibility,
     },
     diagnostic::{Diagnostic, Label},
+    semantic_stack::{Checkpoint, SemanticAttribute, SemanticStack, StackError},
     source::Span,
 };
 
@@ -30,6 +35,7 @@ pub enum Type {
     Class(String),
     Trait(String),
     ClassObject(String),
+    Array(Box<Type>),
     Error,
 }
 
@@ -102,61 +108,32 @@ pub fn analyze(program: &Program) -> SemanticResult {
 
 #[must_use]
 pub fn analyze_with_imports(program: &Program, imports: &[ImportedSymbol]) -> SemanticResult {
-    let mut analyzer = Analyzer {
-        scopes: vec![HashMap::new()],
-        symbols: Vec::new(),
-        resolutions: HashMap::new(),
-        types: HashMap::new(),
-        coercions: HashMap::new(),
-        diagnostics: Vec::new(),
-        classes: HashMap::new(),
-        traits: HashMap::new(),
-        expected_return: None,
-        loop_depth: 0,
-        current_class: None,
-    };
-    analyzer.declare(
-        "print",
-        SymbolKind::Function,
-        Type::Function(vec![Type::Str], Box::new(Type::Void)),
-        false,
-        true,
-        Span::new(crate::source::SourceId(0), 0, 0),
-    );
-    for (name, parameters, result) in [
-        ("round", vec![Type::Decimal, Type::Int], Type::Decimal),
-        ("scale", vec![Type::Decimal], Type::Int),
-        ("to_string", vec![Type::IntegerOrDecimal], Type::Str),
-    ] {
-        analyzer.declare(
-            name,
-            SymbolKind::Function,
-            Type::Function(parameters, Box::new(result)),
-            false,
-            true,
-            Span::new(crate::source::SourceId(0), 0, 0),
-        );
-    }
-    for import in imports {
-        if let Some((name, class)) = &import.class {
-            analyzer.classes.insert(name.clone(), class.clone());
-        }
-        if let Some((name, trait_info)) = &import.trait_info {
-            analyzer.traits.insert(name.clone(), trait_info.clone());
-        }
-        analyzer.declare(
-            &import.name,
-            SymbolKind::Variable,
-            import.ty.clone(),
-            false,
-            true,
-            import.declaration_span,
-        );
-    }
-    analyzer.program(program)
+    Analyzer::new(imports).program(program).0
+}
+
+/// Analyze only for the ARM64-oriented quadruple backend. This opt-in mode
+/// admits the backend's explicitly supported call conversions and runtime
+/// primitive overloads without changing the VM/frontend semantic contract.
+#[must_use]
+pub fn analyze_for_quadruples(program: &Program) -> SemanticResult {
+    Analyzer::new_for_quadruples(&[]).program(program).0
+}
+
+/// Analyze using the same rules while capturing a bounded, replayable stack trace.
+#[must_use]
+pub fn analyze_with_imports_and_trace(
+    program: &Program,
+    imports: &[ImportedSymbol],
+    event_limit: usize,
+) -> (SemanticResult, SemanticTrace) {
+    let mut analyzer = Analyzer::new(imports);
+    analyzer.stack.enable_trace(event_limit);
+    let (result, trace) = analyzer.program(program);
+    (result, trace.unwrap_or_default())
 }
 
 struct Analyzer {
+    stack: SemanticStack,
     scopes: Vec<HashMap<String, SymbolId>>,
     symbols: Vec<Symbol>,
     resolutions: HashMap<ExprId, SymbolId>,
@@ -168,10 +145,77 @@ struct Analyzer {
     expected_return: Option<Type>,
     loop_depth: usize,
     current_class: Option<String>,
+    quadruple_backend: bool,
 }
 
 impl Analyzer {
-    fn program(mut self, program: &Program) -> SemanticResult {
+    fn new(imports: &[ImportedSymbol]) -> Self {
+        Self::with_quadruple_backend(imports, false)
+    }
+
+    fn new_for_quadruples(imports: &[ImportedSymbol]) -> Self {
+        Self::with_quadruple_backend(imports, true)
+    }
+
+    fn with_quadruple_backend(imports: &[ImportedSymbol], quadruple_backend: bool) -> Self {
+        let mut analyzer = Analyzer {
+            stack: SemanticStack::default(),
+            scopes: vec![HashMap::new()],
+            symbols: Vec::new(),
+            resolutions: HashMap::new(),
+            types: HashMap::new(),
+            coercions: HashMap::new(),
+            diagnostics: Vec::new(),
+            classes: HashMap::new(),
+            traits: HashMap::new(),
+            expected_return: None,
+            loop_depth: 0,
+            current_class: None,
+            quadruple_backend,
+        };
+        analyzer.declare(
+            "print",
+            SymbolKind::Function,
+            Type::Function(vec![Type::Str], Box::new(Type::Void)),
+            false,
+            true,
+            Span::new(crate::source::SourceId(0), 0, 0),
+        );
+        for (name, parameters, result) in [
+            ("round", vec![Type::Decimal, Type::Int], Type::Decimal),
+            ("len", vec![Type::Array(Box::new(Type::Error))], Type::Int),
+            ("scale", vec![Type::Decimal], Type::Int),
+            ("to_string", vec![Type::IntegerOrDecimal], Type::Str),
+        ] {
+            analyzer.declare(
+                name,
+                SymbolKind::Function,
+                Type::Function(parameters, Box::new(result)),
+                false,
+                true,
+                Span::new(crate::source::SourceId(0), 0, 0),
+            );
+        }
+        for import in imports {
+            if let Some((name, class)) = &import.class {
+                analyzer.classes.insert(name.clone(), class.clone());
+            }
+            if let Some((name, trait_info)) = &import.trait_info {
+                analyzer.traits.insert(name.clone(), trait_info.clone());
+            }
+            analyzer.declare(
+                &import.name,
+                SymbolKind::Variable,
+                import.ty.clone(),
+                false,
+                true,
+                import.declaration_span,
+            );
+        }
+        analyzer
+    }
+
+    fn program(mut self, program: &Program) -> (SemanticResult, Option<SemanticTrace>) {
         for item in &program.items {
             match item {
                 Item::Class(class) | Item::ExportClass(class) => {
@@ -226,15 +270,26 @@ impl Analyzer {
                 Item::Stmt(stmt) => self.statement(stmt),
             }
         }
-        SemanticResult {
-            symbols: self.symbols,
-            resolutions: self.resolutions,
-            types: self.types,
-            coercions: self.coercions,
-            classes: self.classes,
-            traits: self.traits,
-            diagnostics: self.diagnostics,
+        if !self.stack.is_empty() {
+            self.type_error(
+                "E2099",
+                "pila semántica desbalanceada",
+                Span::new(crate::source::SourceId(0), 0, 0),
+            );
         }
+        let trace = self.stack.take_trace();
+        (
+            SemanticResult {
+                symbols: self.symbols,
+                resolutions: self.resolutions,
+                types: self.types,
+                coercions: self.coercions,
+                classes: self.classes,
+                traits: self.traits,
+                diagnostics: self.diagnostics,
+            },
+            trace,
+        )
     }
 
     fn signature(
@@ -619,6 +674,33 @@ impl Analyzer {
                 self.statement(body);
                 self.loop_depth -= 1;
             }
+            Stmt::Each {
+                name,
+                name_span,
+                iterable,
+                body,
+                ..
+            } => {
+                let iterable_type = self.expression(iterable);
+                let element = match iterable_type {
+                    Type::Array(element) => *element,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.type_error(
+                            "E2019",
+                            format!("`each` requiere un arreglo; se encontró {other:?}"),
+                            iterable.span,
+                        );
+                        Type::Error
+                    }
+                };
+                self.scopes.push(HashMap::new());
+                self.declare(name, SymbolKind::Variable, element, false, true, *name_span);
+                self.loop_depth += 1;
+                self.statement(body);
+                self.loop_depth -= 1;
+                self.scopes.pop();
+            }
             Stmt::Break { span } | Stmt::Continue { span } => {
                 if self.loop_depth == 0 {
                     self.type_error(
@@ -665,11 +747,46 @@ impl Analyzer {
     }
 
     fn expression(&mut self, expression: &Expr) -> Type {
+        let frame = self.stack.checkpoint();
+        self.evaluate(expression);
+        match self.stack.finish(frame, expression.id) {
+            Ok(attribute) => attribute.ty,
+            Err(error) => {
+                self.stack_failure(frame, expression, error);
+                Type::Error
+            }
+        }
+    }
+
+    fn stack_failure(&mut self, frame: Checkpoint, expression: &Expr, error: StackError) {
+        self.type_error(
+            "E2099",
+            format!("invariante de pila semántica: {error:?}"),
+            expression.span,
+        );
+        if self.stack.recover(frame).is_err() {
+            self.type_error("E2099", "checkpoint semántico inválido", expression.span);
+        }
+    }
+
+    fn operand(&mut self, frame: Checkpoint, expression: &Expr) -> Type {
+        match self.stack.pop(frame, expression.id) {
+            Ok(attribute) => attribute.ty,
+            Err(error) => {
+                self.stack_failure(frame, expression, error);
+                Type::Error
+            }
+        }
+    }
+
+    fn evaluate(&mut self, expression: &Expr) {
+        let frame = self.stack.checkpoint();
         let ty = match &expression.kind {
             ExprKind::Literal(literal) => literal_type(literal),
             ExprKind::Name(name) => self.name(expression.id, name, expression.span),
             ExprKind::Unary { op, operand } => {
-                let operand = self.expression(operand);
+                self.evaluate(operand);
+                let operand = self.operand(frame, operand);
                 match op {
                     UnaryOp::Not if operand == Type::Bool => Type::Bool,
                     UnaryOp::Plus | UnaryOp::Minus if numeric(&operand) => operand,
@@ -685,8 +802,10 @@ impl Analyzer {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let left_type = self.expression(left);
-                let right_type = self.expression(right);
+                self.evaluate(left);
+                self.evaluate(right);
+                let right_type = self.operand(frame, right);
+                let left_type = self.operand(frame, left);
                 self.binary(
                     *op,
                     (left.id, left_type),
@@ -694,12 +813,15 @@ impl Analyzer {
                     expression.span,
                 )
             }
-            ExprKind::Assign { target, value } => self.assignment(target, value, expression.span),
+            ExprKind::Assign { target, value } => {
+                self.assignment(frame, target, value, expression.span)
+            }
             ExprKind::Cast {
                 expression: value,
                 type_name,
             } => {
-                let from = self.expression(value);
+                self.evaluate(value);
+                let from = self.operand(frame, value);
                 let to = self.resolve_type(type_name);
                 if from == to || numeric(&from) && numeric(&to) {
                     to
@@ -715,11 +837,17 @@ impl Analyzer {
                 }
             }
             ExprKind::Call { callee, arguments } => {
-                let callee_type = self.expression(callee);
-                let argument_types: Vec<_> = arguments
+                self.evaluate(callee);
+                for argument in arguments {
+                    self.evaluate(argument);
+                }
+                let mut argument_types: Vec<_> = arguments
                     .iter()
-                    .map(|argument| self.expression(argument))
+                    .rev()
+                    .map(|argument| self.operand(frame, argument))
                     .collect();
+                argument_types.reverse();
+                let callee_type = self.operand(frame, callee);
                 if let Type::ClassObject(name) = callee_type {
                     let constructor = self
                         .classes
@@ -740,7 +868,25 @@ impl Analyzer {
                     self.check_arguments(&parameters, &argument_types, arguments, expression.span);
                     Type::Class(name)
                 } else if let Type::Function(parameters, result) = callee_type {
-                    self.check_arguments(&parameters, &argument_types, arguments, expression.span);
+                    if parameters.first() == Some(&Type::Array(Box::new(Type::Error))) {
+                        self.check_len_argument(&argument_types, arguments, expression.span);
+                    } else if self.quadruple_backend
+                        && matches!(&callee.kind, ExprKind::Name(name) if name == "print" || name == "to_string")
+                    {
+                        self.check_quadruple_runtime_arguments(
+                            &callee.kind,
+                            &argument_types,
+                            arguments,
+                            expression.span,
+                        );
+                    } else {
+                        self.check_arguments(
+                            &parameters,
+                            &argument_types,
+                            arguments,
+                            expression.span,
+                        );
+                    }
                     *result
                 } else if callee_type == Type::Error {
                     Type::Error
@@ -753,29 +899,156 @@ impl Analyzer {
                 if let ExprKind::Name(module) = &object.kind
                     && self.lookup(&format!("{module}.{name}")).is_some()
                 {
-                    let ty = self.name(expression.id, &format!("{module}.{name}"), expression.span);
-                    return self.record_type(expression, ty);
+                    self.name(expression.id, &format!("{module}.{name}"), expression.span)
+                } else {
+                    self.evaluate(object);
+                    let object_type = self.operand(frame, object);
+                    self.member(&object_type, name, expression.span)
                 }
-                let object_type = self.expression(object);
-                self.member(&object_type, name, expression.span)
             }
             ExprKind::Index { object, index } => {
-                self.expression(object);
-                self.expression(index);
-                self.type_error(
-                    "E2015",
-                    "la indexación todavía no está disponible",
-                    expression.span,
-                );
-                Type::Error
+                self.evaluate(object);
+                self.evaluate(index);
+                let index_type = self.operand(frame, index);
+                let object_type = self.operand(frame, object);
+                self.index_element(&object_type, &index_type, index, expression.span)
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                for element in elements {
+                    self.evaluate(element);
+                }
+                let mut types: Vec<_> = elements
+                    .iter()
+                    .rev()
+                    .map(|element| self.operand(frame, element))
+                    .collect();
+                types.reverse();
+                let first = types.first().cloned().unwrap_or(Type::Error);
+                for (element, ty) in elements.iter().zip(&types).skip(1) {
+                    if !self.assignable(&first, ty, element.id) {
+                        self.type_error(
+                            "E2018",
+                            format!(
+                                "los elementos del arreglo deben tener el mismo tipo; se esperaba {first:?} y se encontró {ty:?}"
+                            ),
+                            element.span,
+                        );
+                    }
+                }
+                Type::Array(Box::new(first))
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.evaluate(value);
+                self.evaluate(count);
+                let count_type = self.operand(frame, count);
+                let value_type = self.operand(frame, value);
+                if !self.assignable(&Type::Int, &count_type, count.id) {
+                    self.type_error(
+                        "E2017",
+                        format!("el tamaño del arreglo debe ser int; se encontró {count_type:?}"),
+                        count.span,
+                    );
+                }
+                Type::Array(Box::new(value_type))
             }
         };
-        self.record_type(expression, ty)
+        self.types.insert(expression.id, ty.clone());
+        let (rule, reduced) = match &expression.kind {
+            ExprKind::Literal(_) => ("literal", false),
+            ExprKind::Name(_) => ("name", false),
+            ExprKind::Unary { .. } => ("unary", true),
+            ExprKind::Binary { op, .. } => (
+                match op {
+                    BinaryOp::Add => "add",
+                    BinaryOp::Subtract => "subtract",
+                    BinaryOp::Multiply => "multiply",
+                    BinaryOp::Divide => "divide",
+                    BinaryOp::Remainder => "remainder",
+                    BinaryOp::Power => "power",
+                    BinaryOp::And => "and",
+                    BinaryOp::Or => "or",
+                    _ => "compare",
+                },
+                true,
+            ),
+            ExprKind::Assign { .. } => ("assignment", true),
+            ExprKind::Call { .. } => ("call", true),
+            ExprKind::Member { .. } => ("member", true),
+            ExprKind::Index { .. } => ("index", true),
+            ExprKind::ArrayLiteral { .. } => ("array literal", true),
+            ExprKind::ArrayRepeat { .. } => ("array repeat", true),
+            ExprKind::Cast { .. } => ("cast", true),
+        };
+        self.stack.push_result(
+            SemanticAttribute {
+                expression: expression.id,
+                ty,
+                span: expression.span,
+            },
+            rule,
+            reduced,
+        );
     }
 
-    fn record_type(&mut self, expression: &Expr, ty: Type) -> Type {
-        self.types.insert(expression.id, ty.clone());
-        ty
+    fn check_len_argument(&mut self, found: &[Type], arguments: &[Expr], span: Span) {
+        if found.len() != 1 {
+            self.type_error("E2004", "cantidad de argumentos incorrecta", span);
+        } else if !matches!(found[0], Type::Array(_) | Type::Error) {
+            self.type_error(
+                "E2019",
+                format!("`len` requiere un arreglo; se encontró {:?}", found[0]),
+                arguments[0].span,
+            );
+        }
+    }
+
+    fn index_element(
+        &mut self,
+        object: &Type,
+        index: &Type,
+        index_expression: &Expr,
+        span: Span,
+    ) -> Type {
+        let Type::Array(element) = object else {
+            if *object != Type::Error {
+                self.type_error(
+                    "E2016",
+                    format!("solo se puede indexar un arreglo; se encontró {object:?}"),
+                    span,
+                );
+            }
+            return Type::Error;
+        };
+        if !self.assignable(&Type::Int, index, index_expression.id) {
+            self.type_error(
+                "E2017",
+                format!("el índice debe ser int; se encontró {index:?}"),
+                index_expression.span,
+            );
+        }
+        (**element).clone()
+    }
+
+    fn array_root_mutable(&mut self, expression: &Expr) -> Option<(String, Span)> {
+        match &expression.kind {
+            ExprKind::Name(name) => {
+                let symbol = &self.symbols[self.lookup(name)?.0];
+                // Arrays are references: a parameter cannot be rebound, but the
+                // elements it points to stay writable (there are no `mut` parameters).
+                (!symbol.mutable && symbol.kind != SymbolKind::Parameter)
+                    .then(|| (name.clone(), symbol.declaration_span))
+            }
+            ExprKind::Member { object, name } => {
+                let class_name = match self.types.get(&object.id)? {
+                    Type::Class(class) | Type::ClassObject(class) => class.clone(),
+                    _ => return None,
+                };
+                let field = self.classes.get(&class_name)?.fields.get(name)?;
+                (!field.mutable).then(|| (name.clone(), field.declaration_span))
+            }
+            ExprKind::Index { object, .. } => self.array_root_mutable(object),
+            _ => None,
+        }
     }
 
     fn check_arguments(
@@ -796,6 +1069,33 @@ impl Analyzer {
                     argument.span,
                 );
             }
+        }
+    }
+
+    fn check_quadruple_runtime_arguments(
+        &mut self,
+        callee: &ExprKind,
+        found: &[Type],
+        arguments: &[Expr],
+        span: Span,
+    ) {
+        if found.len() != 1 {
+            self.type_error("E2004", "cantidad de argumentos incorrecta", span);
+            return;
+        }
+        let allowed = matches!(
+            &found[0],
+            Type::Int | Type::Decimal | Type::Bool | Type::Str
+        );
+        if !allowed {
+            let ExprKind::Name(name) = callee else {
+                return;
+            };
+            self.type_error(
+                "E2005",
+                format!("argumento no compatible para {name}: {:?}", found[0]),
+                arguments[0].span,
+            );
         }
     }
 
@@ -858,10 +1158,12 @@ impl Analyzer {
         symbol.ty.clone()
     }
 
-    fn assignment(&mut self, target: &Expr, value: &Expr, span: Span) -> Type {
-        let value_type = self.expression(value);
+    fn assignment(&mut self, frame: Checkpoint, target: &Expr, value: &Expr, span: Span) -> Type {
+        self.evaluate(value);
         if let ExprKind::Member { object, name } = &target.kind {
-            let object_type = self.expression(object);
+            self.evaluate(object);
+            let object_type = self.operand(frame, object);
+            let value_type = self.operand(frame, value);
             let target_type = self.member(&object_type, name, target.span);
             let class_name = match &object_type {
                 Type::Class(name) | Type::ClassObject(name) => Some(name),
@@ -884,6 +1186,32 @@ impl Analyzer {
             self.types.insert(target.id, target_type.clone());
             return target_type;
         }
+        if let ExprKind::Index { object, index } = &target.kind {
+            self.evaluate(object);
+            self.evaluate(index);
+            let index_type = self.operand(frame, index);
+            let object_type = self.operand(frame, object);
+            let value_type = self.operand(frame, value);
+            let element = self.index_element(&object_type, &index_type, index, target.span);
+            if let Some((name, declaration)) = self.array_root_mutable(object) {
+                self.related_error(
+                    "E2003",
+                    format!("`{name}` es inmutable"),
+                    target.span,
+                    declaration,
+                );
+            }
+            if !self.assignable(&element, &value_type, value.id) {
+                self.type_error(
+                    "E2005",
+                    format!("no se puede asignar {value_type:?} a {element:?}"),
+                    span,
+                );
+            }
+            self.types.insert(target.id, element.clone());
+            return element;
+        }
+        let value_type = self.operand(frame, value);
         let ExprKind::Name(name) = &target.kind else {
             self.type_error(
                 "E2004",
@@ -938,6 +1266,7 @@ impl Analyzer {
         }
         match op {
             BinaryOp::And | BinaryOp::Or if left == Type::Bool && right == Type::Bool => Type::Bool,
+            BinaryOp::Add if left == Type::Str && right == Type::Str => Type::Str,
             BinaryOp::Equal | BinaryOp::NotEqual if left == right => Type::Bool,
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual
                 if left == right && numeric(&left) =>
@@ -1011,20 +1340,20 @@ impl Analyzer {
         }
         .clone();
         if left != &result {
-            self.coercions.insert(left_id, result.clone());
+            self.record_coercion(left_id, result.clone());
         }
         if right != &result {
-            self.coercions.insert(right_id, result.clone());
+            self.record_coercion(right_id, result.clone());
         }
         result
     }
 
     fn promote_decimal(&mut self, left_id: ExprId, left: &Type, right_id: ExprId, right: &Type) {
         if left != &Type::Decimal {
-            self.coercions.insert(left_id, Type::Decimal);
+            self.record_coercion(left_id, Type::Decimal);
         }
         if right != &Type::Decimal {
-            self.coercions.insert(right_id, Type::Decimal);
+            self.record_coercion(right_id, Type::Decimal);
         }
     }
 
@@ -1074,6 +1403,11 @@ impl Analyzer {
             .rev()
             .find_map(|scope| scope.get(name).copied())
     }
+    fn record_coercion(&mut self, expression: ExprId, ty: Type) {
+        self.stack.conversion(expression, &ty);
+        self.coercions.insert(expression, ty);
+    }
+
     fn assignable(&mut self, expected: &Type, found: &Type, expression: ExprId) -> bool {
         if expected == found || *expected == Type::Error || *found == Type::Error {
             return true;
@@ -1081,10 +1415,14 @@ impl Analyzer {
         if *expected == Type::IntegerOrDecimal {
             return integer_rank(found).is_some() || *found == Type::Decimal;
         }
+        if self.quadruple_backend && *expected == Type::Decimal && *found == Type::Int {
+            self.record_coercion(expression, Type::Decimal);
+            return true;
+        }
         if integer_rank(found)
             .is_some_and(|from| integer_rank(expected).is_some_and(|to| from <= to))
         {
-            self.coercions.insert(expression, expected.clone());
+            self.record_coercion(expression, expected.clone());
             return true;
         }
         if let Type::Trait(name) = expected
@@ -1099,6 +1437,17 @@ impl Analyzer {
         false
     }
     fn resolve_type(&mut self, name: &TypeName) -> Type {
+        if let Some(inner) = name
+            .name
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let element = self.resolve_type(&TypeName {
+                name: inner.to_owned(),
+                span: name.span,
+            });
+            return Type::Array(Box::new(element));
+        }
         match name.name.as_str() {
             "byte" => Type::Byte,
             "short" => Type::Short,
@@ -1206,5 +1555,27 @@ fn always_returns(statement: &Stmt) -> bool {
             ..
         } => always_returns(then_branch) && always_returns(else_branch),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+
+    #[test]
+    fn evaluator_produces_one_attribute_and_recovers_without_leaking() {
+        let parsed = crate::analyze("2 + 3 * 4; missing + true; 7;");
+        let mut analyzer = Analyzer::new(&[]);
+        for item in &parsed.program.items {
+            let Item::Stmt(Stmt::Expression { expression, .. }) = item else {
+                panic!("expected expression");
+            };
+            let frame = analyzer.stack.checkpoint();
+            analyzer.evaluate(expression);
+            let attribute = analyzer.stack.finish(frame, expression.id).unwrap();
+            assert_eq!(attribute.ty, analyzer.types[&expression.id]);
+            assert!(analyzer.stack.is_empty());
+        }
+        assert!(analyzer.diagnostics.iter().any(|d| d.code == "E2002"));
     }
 }

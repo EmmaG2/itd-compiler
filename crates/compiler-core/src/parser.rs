@@ -336,6 +336,9 @@ impl Parser<'_> {
         if self.matches(TokenKind::While) {
             return self.while_statement();
         }
+        if self.matches(TokenKind::Each) {
+            return self.each_statement();
+        }
         if self.matches(TokenKind::Return) {
             return self.return_statement();
         }
@@ -411,6 +414,24 @@ impl Parser<'_> {
         })
     }
 
+    fn each_statement(&mut self) -> Option<Stmt> {
+        let start = self.previous().span;
+        let name = self
+            .take(TokenKind::Identifier, "nombre de la variable de iteración")?
+            .clone();
+        self.take(TokenKind::In, "`in`")?;
+        let iterable = self.expression(0)?;
+        let body = Box::new(self.block()?);
+        let span = self.join(start, body.span());
+        Some(Stmt::Each {
+            name: name.lexeme,
+            name_span: name.span,
+            iterable,
+            body,
+            span,
+        })
+    }
+
     fn return_statement(&mut self) -> Option<Stmt> {
         let start = self.previous().span;
         let value = if self.at(TokenKind::Semicolon) {
@@ -463,6 +484,7 @@ impl Parser<'_> {
                     ..expression
                 }
             }
+            TokenKind::LeftBracket => self.array_literal(&token)?,
             TokenKind::Plus | TokenKind::Minus | TokenKind::Not | TokenKind::Bang => {
                 let op = match token.kind {
                     TokenKind::Plus => UnaryOp::Plus,
@@ -541,6 +563,33 @@ impl Parser<'_> {
         Some(left)
     }
 
+    fn array_literal(&mut self, open: &Token) -> Option<Expr> {
+        let first = self.expression(0)?;
+        if self.matches(TokenKind::Semicolon) {
+            let count = self.expression(0)?;
+            let end = self.take(TokenKind::RightBracket, "`]`")?.span;
+            return Some(self.expr(
+                ExprKind::ArrayRepeat {
+                    value: Box::new(first),
+                    count: Box::new(count),
+                },
+                self.join(open.span, end),
+            ));
+        }
+        let mut elements = vec![first];
+        while self.matches(TokenKind::Comma) {
+            if self.at(TokenKind::RightBracket) {
+                break;
+            }
+            elements.push(self.expression(0)?);
+        }
+        let end = self.take(TokenKind::RightBracket, "`]`")?.span;
+        Some(self.expr(
+            ExprKind::ArrayLiteral { elements },
+            self.join(open.span, end),
+        ))
+    }
+
     fn call(&mut self, callee: Expr) -> Option<Expr> {
         self.advance();
         let mut arguments = Vec::new();
@@ -592,6 +641,14 @@ impl Parser<'_> {
 
     fn type_name(&mut self) -> Option<TypeName> {
         let token = self.advance().clone();
+        if token.kind == TokenKind::LeftBracket {
+            let element = self.type_name()?;
+            let end = self.take(TokenKind::RightBracket, "`]`")?.span;
+            return Some(TypeName {
+                name: format!("[{}]", element.name),
+                span: self.join(token.span, end),
+            });
+        }
         if matches!(
             token.kind,
             TokenKind::Identifier
@@ -673,6 +730,7 @@ impl Parser<'_> {
                         | TokenKind::Export
                         | TokenKind::If
                         | TokenKind::While
+                        | TokenKind::Each
                         | TokenKind::Break
                         | TokenKind::Continue
                         | TokenKind::Return

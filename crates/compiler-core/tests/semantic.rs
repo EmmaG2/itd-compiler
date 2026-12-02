@@ -84,3 +84,26 @@ fn creates_function_scope_and_checks_calls_and_returns() {
             .any(|symbol| symbol.name == "answer" && symbol.ty == Type::Int)
     );
 }
+
+#[test]
+fn concatenates_strings_and_rejects_other_string_operations() {
+    let valid = semantic(r#"let greeting: str := "ho" + "la"; let again: str := greeting + "!";"#);
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+
+    for source in [
+        r#"let text := "n: " + 1;"#,
+        r#"let text := 1 + "n";"#,
+        r#"let text := "a" - "b";"#,
+        r#"let text := "a" * "b";"#,
+    ] {
+        let invalid = semantic(source);
+        assert!(
+            invalid
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "E2004"),
+            "{source}: {:?}",
+            invalid.diagnostics
+        );
+    }
+}

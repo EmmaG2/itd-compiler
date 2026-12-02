@@ -36,6 +36,7 @@ Los tokens pospuestos se reconocen para producir un error claro del parser. No i
 - [Módulos](modules.md)
 - [Modelo de objetos](object-model.md)
 - [Bytecode y VM](bytecode.md)
+- [Pila de atributos semánticos](semantic-stack.md)
 
 - [Programa válido](examples/valid.itd): debe superar lexer y, cuando existan, parser y análisis semántico.
 - [Errores léxicos](examples/invalid-lexical.itd): rechazado por el lexer.
@@ -43,6 +44,6 @@ Los tokens pospuestos se reconocen para producir un error claro del parser. No i
 
 ## Estado ejecutable
 
-Clases, composición, traits, funciones, recursión, ciclos `while`, módulos y decimales se compilan a bytecode real. La indexación solo se reconoce sintácticamente y se rechaza con `E2015`; no hay colecciones ni `each` ejecutable. Herencia, genéricos, async y compilación nativa siguen fuera de alcance.
+Clases, composición, traits, funciones, recursión, ciclos `while`, módulos y decimales se compilan a bytecode real. Los arreglos de tamaño fijo (`[int]`, literales `[1, 2]` y `[0; n]`, índices, `len` y `each`) se ejecutan en la VM y en el backend nativo. Herencia, genéricos y async siguen fuera de alcance.
 
 Consulta el [catálogo ejecutable](examples/README.md), el [contrato del bytecode](bytecode.md) y las [mediciones](performance.md). En la app, **Ampliar AST** abre el grafo en un modal de pantalla completa; Escape lo cierra y devuelve el foco. Controles, etiquetas y minimapa comparten el tema de la aplicación.

@@ -124,7 +124,13 @@ pub fn validate(chunk: &Chunk) -> Result<(), Diagnostic> {
                 | Instruction::JumpIfFalse(_)
                 | Instruction::JumpIfTrue(_) => (1, 0),
                 Instruction::Dup => (1, 2),
-                Instruction::Binary(_) | Instruction::SetField(_) => (2, 1),
+                Instruction::Binary(_)
+                | Instruction::SetField(_)
+                | Instruction::RepeatArray
+                | Instruction::GetIndex => (2, 1),
+                Instruction::SetIndex => (3, 1),
+                Instruction::NewArray(n) => (*n, 1),
+                Instruction::ArrayLen => (1, 1),
                 Instruction::Unary(_)
                 | Instruction::Cast(_)
                 | Instruction::BindMethod(_)

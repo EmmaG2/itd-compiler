@@ -15,6 +15,7 @@ use compiler_core::{
     project::{Project, ProjectAnalysis},
     run_compiled,
     runtime::RuntimeLimits,
+    semantic::SemanticResult,
     source::{SourceMap, Span},
 };
 use serde::Serialize;
@@ -27,7 +28,11 @@ const MAX_TOKENS: usize = 20_000;
 const MAX_SYMBOLS: usize = 5_000;
 const MAX_AST_NODES: usize = 2_000;
 mod inspection;
+mod native_inspection;
+mod semantic_trace;
 use inspection::{BytecodeDto, bytecode_dto};
+use native_inspection::{NativeInspectionDto, native_inspection_dto};
+use semantic_trace::{SemanticTraceDto, trace_dto};
 
 #[derive(Default)]
 struct AppState {
@@ -86,6 +91,22 @@ struct AstNodeDto {
     kind: String,
     label: String,
     location: Option<LocationDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic: Option<SemanticNodeDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SemanticNodeDto {
+    inferred_type: Option<String>,
+    source_type: Option<String>,
+    symbol: Option<ResolvedSymbolDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ResolvedSymbolDto {
+    id: usize,
+    name: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,6 +114,7 @@ struct AstNodeDto {
 struct AstGraphDto {
     nodes: Vec<AstNodeDto>,
     truncated: bool,
+    partial: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -102,6 +124,8 @@ struct AnalysisDto {
     tokens: Vec<TokenDto>,
     symbols: Vec<SymbolDto>,
     ast: AstGraphDto,
+    semantic_ast: Option<AstGraphDto>,
+    semantic_stack: Option<SemanticTraceDto>,
     bytecode: BytecodeDto,
 }
 
@@ -123,11 +147,20 @@ struct ProjectDto {
 #[tauri::command]
 async fn analyze_source(source: String, virtual_path: String) -> Result<AnalysisDto, CommandError> {
     validate_source(&source, &virtual_path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        analysis_dto(compiler_core::analyze(&source), &virtual_path)
-    })
-    .await
-    .map_err(|_| internal_error())
+    tauri::async_runtime::spawn_blocking(move || inspect_source(&source, &virtual_path))
+        .await
+        .map_err(|_| internal_error())
+}
+
+#[tauri::command]
+async fn inspect_native(
+    source: String,
+    virtual_path: String,
+) -> Result<NativeInspectionDto, CommandError> {
+    validate_source(&source, &virtual_path)?;
+    tauri::async_runtime::spawn_blocking(move || native_inspection_dto(&source, &virtual_path))
+        .await
+        .map_err(|_| internal_error())
 }
 
 #[tauri::command]
@@ -262,6 +295,15 @@ async fn run_project(
     result
 }
 
+fn inspect_source(source: &str, virtual_path: &str) -> AnalysisDto {
+    let (result, trace) =
+        compiler_core::analyze_with_trace(source, compiler_core::semantic::MAX_TRACE_EVENTS);
+    let trace = trace.map(|trace| trace_dto(trace, &result.sources, virtual_path));
+    let mut dto = analysis_dto(result, virtual_path);
+    dto.semantic_stack = trace;
+    dto
+}
+
 fn analysis_dto(mut result: AnalysisResult, virtual_path: &str) -> AnalysisDto {
     let chunk = if result
         .diagnostics
@@ -293,6 +335,14 @@ fn analysis_dto(mut result: AnalysisResult, virtual_path: &str) -> AnalysisDto {
         })
         .collect();
     let ast = ast_dto(&result.program, &result.sources, virtual_path);
+    let semantic_ast = result.semantic.as_ref().map(|semantic| {
+        build_ast_graph(
+            &result.program,
+            &result.sources,
+            virtual_path,
+            Some(semantic),
+        )
+    });
     let symbols = result.semantic.map_or_else(Vec::new, |semantic| {
         semantic
             .symbols
@@ -310,6 +360,8 @@ fn analysis_dto(mut result: AnalysisResult, virtual_path: &str) -> AnalysisDto {
         tokens,
         symbols,
         ast,
+        semantic_ast,
+        semantic_stack: None,
         bytecode,
     }
 }
@@ -319,6 +371,7 @@ struct AstBuilder<'a> {
     sources: &'a SourceMap,
     fallback: &'a str,
     truncated: bool,
+    semantic: Option<&'a SemanticResult>,
 }
 
 impl<'a> AstBuilder<'a> {
@@ -342,11 +395,15 @@ impl<'a> AstBuilder<'a> {
             kind: kind.to_owned(),
             label: label.chars().take(128).collect(),
             location: span.map(|value| location(self.sources, value, self.fallback)),
+            semantic: None,
         });
         Some(id)
     }
 
     fn program(&mut self, program: &Program) {
+        if program.items.is_empty() {
+            return;
+        }
         let Some(id) = self.push(None, None, "Program", "Program".to_owned(), None) else {
             return;
         };
@@ -571,6 +628,25 @@ impl<'a> AstBuilder<'a> {
                 self.expr(&id, "condition", condition);
                 self.stmt(&id, "body", body);
             }
+            Stmt::Each {
+                name,
+                iterable,
+                body,
+                span,
+                ..
+            } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "Each",
+                    format!("each {name}"),
+                    Some(*span),
+                ) else {
+                    return;
+                };
+                self.expr(&id, "iterable", iterable);
+                self.stmt(&id, "body", body);
+            }
             Stmt::Break { span } => {
                 self.push(
                     Some(parent),
@@ -618,6 +694,57 @@ impl<'a> AstBuilder<'a> {
         }
     }
     fn expr(&mut self, parent: &str, relation: &str, value: &Expr) {
+        let metadata = self.semantic.map(|semantic| SemanticNodeDto {
+            inferred_type: semantic.types.get(&value.id).map(|ty| format!("{ty:?}")),
+            source_type: None,
+            symbol: semantic.resolutions.get(&value.id).and_then(|id| {
+                semantic.symbols.get(id.0).map(|symbol| ResolvedSymbolDto {
+                    id: symbol.id.0,
+                    name: symbol.name.clone(),
+                })
+            }),
+        });
+        let conversion = self
+            .semantic
+            .and_then(|semantic| semantic.coercions.get(&value.id));
+        let conversion_parent = if let Some(target) = conversion {
+            let index = self.nodes.len();
+            let Some(id) = self.push(
+                Some(parent),
+                Some(relation),
+                "Coercion",
+                format!("→ {target:?}"),
+                Some(value.span),
+            ) else {
+                return;
+            };
+            self.nodes[index].semantic = Some(SemanticNodeDto {
+                inferred_type: Some(format!("{target:?}")),
+                source_type: metadata
+                    .as_ref()
+                    .and_then(|data| data.inferred_type.clone()),
+                symbol: None,
+            });
+            Some(id)
+        } else {
+            None
+        };
+        let index = self.nodes.len();
+        self.expr_node(
+            conversion_parent.as_deref().unwrap_or(parent),
+            if conversion_parent.is_some() {
+                "operand"
+            } else {
+                relation
+            },
+            value,
+        );
+        if let Some(node) = self.nodes.get_mut(index) {
+            node.semantic = metadata;
+        }
+    }
+
+    fn expr_node(&mut self, parent: &str, relation: &str, value: &Expr) {
         match &value.kind {
             ExprKind::Literal(literal) => {
                 self.push(
@@ -705,6 +832,33 @@ impl<'a> AstBuilder<'a> {
                 };
                 self.expr(&id, "object", object);
             }
+            ExprKind::ArrayLiteral { elements } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "ArrayLiteral",
+                    "[…]".to_owned(),
+                    Some(value.span),
+                ) else {
+                    return;
+                };
+                for element in elements {
+                    self.expr(&id, "element", element);
+                }
+            }
+            ExprKind::ArrayRepeat { value: item, count } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "ArrayRepeat",
+                    "[;]".to_owned(),
+                    Some(value.span),
+                ) else {
+                    return;
+                };
+                self.expr(&id, "value", item);
+                self.expr(&id, "count", count);
+            }
             ExprKind::Index { object, index } => {
                 let Some(id) = self.push(
                     Some(parent),
@@ -739,16 +893,32 @@ impl<'a> AstBuilder<'a> {
 }
 
 fn ast_dto(program: &Program, sources: &SourceMap, fallback: &str) -> AstGraphDto {
+    build_ast_graph(program, sources, fallback, None)
+}
+
+fn build_ast_graph(
+    program: &Program,
+    sources: &SourceMap,
+    fallback: &str,
+    semantic: Option<&SemanticResult>,
+) -> AstGraphDto {
     let mut builder = AstBuilder {
         nodes: Vec::new(),
         sources,
         fallback,
         truncated: false,
+        semantic,
     };
     builder.program(program);
     AstGraphDto {
         nodes: builder.nodes,
         truncated: builder.truncated,
+        partial: semantic.is_some_and(|result| {
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == compiler_core::diagnostic::Severity::Error)
+        }),
     }
 }
 
@@ -856,6 +1026,7 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             analyze_source,
+            inspect_native,
             run_source,
             cancel_run,
             open_project,
@@ -869,6 +1040,46 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposes_real_semantic_stack_states_and_unicode_locations() {
+        let dto = inspect_source("let text := \"é\"; 2 + 3 * 4;", "lesson.itd");
+        let trace = dto.semantic_stack.unwrap();
+        assert!(!trace.truncated);
+        assert!(trace.events.iter().any(|event| event.kind == "reduce"));
+        assert_eq!(trace.events.last().unwrap().depth_after, 0);
+        let event = trace
+            .events
+            .iter()
+            .find(|event| event.location.start == 18)
+            .unwrap();
+        assert_eq!(event.location.column, 18);
+        assert_eq!(event.location.file, "lesson.itd");
+        assert!(
+            inspect_source("let := ;", "main.itd")
+                .semantic_stack
+                .is_none()
+        );
+        assert!(
+            inspect_source("missing;", "main.itd")
+                .semantic_stack
+                .is_some()
+        );
+        assert!(
+            inspect_source("", "main.itd")
+                .semantic_stack
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let source = "1;".repeat(compiler_core::semantic::MAX_TRACE_EVENTS);
+        let trace = inspect_source(&source, "main.itd").semantic_stack.unwrap();
+        assert!(trace.truncated);
+        assert_eq!(
+            trace.events.len(),
+            compiler_core::semantic::MAX_TRACE_EVENTS
+        );
+    }
 
     #[test]
     fn validates_boundaries_and_maps_precise_diagnostics() {
@@ -909,5 +1120,103 @@ mod tests {
         let graph = ast_dto(&analysis.program, &analysis.sources, "main.itd");
         assert_eq!(graph.nodes.len(), MAX_AST_NODES);
         assert!(graph.truncated);
+    }
+
+    #[test]
+    fn projects_real_types_symbols_and_implicit_conversions() {
+        let dto = analysis_dto(
+            compiler_core::analyze("let count := 2; let total := count + 0.5dec;"),
+            "main.itd",
+        );
+        assert!(dto.ast.nodes.iter().all(|node| node.semantic.is_none()));
+        assert!(!dto.ast.nodes.iter().any(|node| node.kind == "Coercion"));
+        let graph = dto.semantic_ast.unwrap();
+        assert!(!graph.partial);
+        let conversion = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == "Coercion")
+            .unwrap();
+        let metadata = conversion.semantic.as_ref().unwrap();
+        assert_eq!(metadata.source_type.as_deref(), Some("Int"));
+        assert_eq!(metadata.inferred_type.as_deref(), Some("Decimal"));
+        let name = graph.nodes.iter().find(|node| node.kind == "Name").unwrap();
+        assert_eq!(name.parent_id.as_deref(), Some(conversion.id.as_str()));
+        let metadata = name.semantic.as_ref().unwrap();
+        assert_eq!(metadata.inferred_type.as_deref(), Some("Int"));
+        assert_eq!(metadata.symbol.as_ref().unwrap().name, "count");
+        assert_eq!(
+            name.location.as_ref().unwrap().start,
+            conversion.location.as_ref().unwrap().start
+        );
+        assert!(graph.nodes.iter().any(|node| node.kind == "Binary"
+            && node.semantic.as_ref().unwrap().inferred_type.as_deref() == Some("Decimal")));
+    }
+
+    #[test]
+    fn keeps_shadowed_symbols_distinct_and_semantic_failures_honest() {
+        let dto = analysis_dto(
+            compiler_core::analyze("let value := 1; { let value := true; value; } value;"),
+            "main.itd",
+        );
+        let graph = dto.semantic_ast.unwrap();
+        let ids: std::collections::HashSet<_> = graph
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                node.semantic
+                    .as_ref()?
+                    .symbol
+                    .as_ref()
+                    .map(|symbol| symbol.id)
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let invalid = analysis_dto(compiler_core::analyze("missing;"), "main.itd");
+        let graph = invalid.semantic_ast.unwrap();
+        assert!(graph.partial);
+        let metadata = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == "Name")
+            .unwrap()
+            .semantic
+            .as_ref()
+            .unwrap();
+        assert_eq!(metadata.inferred_type.as_deref(), Some("Error"));
+        assert!(metadata.symbol.is_none());
+        assert!(
+            analysis_dto(compiler_core::analyze("let := ;"), "main.itd")
+                .semantic_ast
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn keeps_empty_source_graphs_empty() {
+        for source in ["", " \n\t "] {
+            let dto = analysis_dto(compiler_core::analyze(source), "main.itd");
+            assert!(dto.ast.nodes.is_empty());
+            let semantic = dto.semantic_ast.unwrap();
+            assert!(semantic.nodes.is_empty());
+            assert!(!semantic.partial);
+        }
+    }
+
+    #[test]
+    fn bounds_semantic_graphs_without_orphans() {
+        let source = "{ let count := 2; count + 0.5dec; }\n".repeat(MAX_AST_NODES);
+        let graph = analysis_dto(compiler_core::analyze(&source), "main.itd")
+            .semantic_ast
+            .unwrap();
+        assert_eq!(graph.nodes.len(), MAX_AST_NODES);
+        assert!(graph.truncated);
+        let mut seen = std::collections::HashSet::new();
+        for node in &graph.nodes {
+            if let Some(parent) = &node.parent_id {
+                assert!(seen.contains(parent));
+            }
+            seen.insert(node.id.clone());
+        }
     }
 }
