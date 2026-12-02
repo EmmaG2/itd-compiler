@@ -9,7 +9,7 @@ const keywords = new Set(
 const types = new Set(
   'int long str decimal double char float short byte bool void'.split(' '),
 )
-const builtins = new Set(['print', 'to_string', 'round', 'scale'])
+const builtins = new Set(['print', 'to_string', 'round', 'scale', 'len'])
 
 export function syntaxRanges(source: string) {
   // Match comments and literals first so their contents cannot become keywords.

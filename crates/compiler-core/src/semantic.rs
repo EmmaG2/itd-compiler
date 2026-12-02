@@ -35,6 +35,7 @@ pub enum Type {
     Class(String),
     Trait(String),
     ClassObject(String),
+    Array(Box<Type>),
     Error,
 }
 
@@ -182,6 +183,7 @@ impl Analyzer {
         );
         for (name, parameters, result) in [
             ("round", vec![Type::Decimal, Type::Int], Type::Decimal),
+            ("len", vec![Type::Array(Box::new(Type::Error))], Type::Int),
             ("scale", vec![Type::Decimal], Type::Int),
             ("to_string", vec![Type::IntegerOrDecimal], Type::Str),
         ] {
@@ -672,6 +674,33 @@ impl Analyzer {
                 self.statement(body);
                 self.loop_depth -= 1;
             }
+            Stmt::Each {
+                name,
+                name_span,
+                iterable,
+                body,
+                ..
+            } => {
+                let iterable_type = self.expression(iterable);
+                let element = match iterable_type {
+                    Type::Array(element) => *element,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.type_error(
+                            "E2019",
+                            format!("`each` requiere un arreglo; se encontró {other:?}"),
+                            iterable.span,
+                        );
+                        Type::Error
+                    }
+                };
+                self.scopes.push(HashMap::new());
+                self.declare(name, SymbolKind::Variable, element, false, true, *name_span);
+                self.loop_depth += 1;
+                self.statement(body);
+                self.loop_depth -= 1;
+                self.scopes.pop();
+            }
             Stmt::Break { span } | Stmt::Continue { span } => {
                 if self.loop_depth == 0 {
                     self.type_error(
@@ -839,7 +868,9 @@ impl Analyzer {
                     self.check_arguments(&parameters, &argument_types, arguments, expression.span);
                     Type::Class(name)
                 } else if let Type::Function(parameters, result) = callee_type {
-                    if self.quadruple_backend
+                    if parameters.first() == Some(&Type::Array(Box::new(Type::Error))) {
+                        self.check_len_argument(&argument_types, arguments, expression.span);
+                    } else if self.quadruple_backend
                         && matches!(&callee.kind, ExprKind::Name(name) if name == "print" || name == "to_string")
                     {
                         self.check_quadruple_runtime_arguments(
@@ -878,14 +909,47 @@ impl Analyzer {
             ExprKind::Index { object, index } => {
                 self.evaluate(object);
                 self.evaluate(index);
-                self.operand(frame, index);
-                self.operand(frame, object);
-                self.type_error(
-                    "E2015",
-                    "la indexación todavía no está disponible",
-                    expression.span,
-                );
-                Type::Error
+                let index_type = self.operand(frame, index);
+                let object_type = self.operand(frame, object);
+                self.index_element(&object_type, &index_type, index, expression.span)
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                for element in elements {
+                    self.evaluate(element);
+                }
+                let mut types: Vec<_> = elements
+                    .iter()
+                    .rev()
+                    .map(|element| self.operand(frame, element))
+                    .collect();
+                types.reverse();
+                let first = types.first().cloned().unwrap_or(Type::Error);
+                for (element, ty) in elements.iter().zip(&types).skip(1) {
+                    if !self.assignable(&first, ty, element.id) {
+                        self.type_error(
+                            "E2018",
+                            format!(
+                                "los elementos del arreglo deben tener el mismo tipo; se esperaba {first:?} y se encontró {ty:?}"
+                            ),
+                            element.span,
+                        );
+                    }
+                }
+                Type::Array(Box::new(first))
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.evaluate(value);
+                self.evaluate(count);
+                let count_type = self.operand(frame, count);
+                let value_type = self.operand(frame, value);
+                if !self.assignable(&Type::Int, &count_type, count.id) {
+                    self.type_error(
+                        "E2017",
+                        format!("el tamaño del arreglo debe ser int; se encontró {count_type:?}"),
+                        count.span,
+                    );
+                }
+                Type::Array(Box::new(value_type))
             }
         };
         self.types.insert(expression.id, ty.clone());
@@ -910,7 +974,9 @@ impl Analyzer {
             ExprKind::Assign { .. } => ("assignment", true),
             ExprKind::Call { .. } => ("call", true),
             ExprKind::Member { .. } => ("member", true),
-            ExprKind::Index { .. } => ("unsupported index", true),
+            ExprKind::Index { .. } => ("index", true),
+            ExprKind::ArrayLiteral { .. } => ("array literal", true),
+            ExprKind::ArrayRepeat { .. } => ("array repeat", true),
             ExprKind::Cast { .. } => ("cast", true),
         };
         self.stack.push_result(
@@ -922,6 +988,67 @@ impl Analyzer {
             rule,
             reduced,
         );
+    }
+
+    fn check_len_argument(&mut self, found: &[Type], arguments: &[Expr], span: Span) {
+        if found.len() != 1 {
+            self.type_error("E2004", "cantidad de argumentos incorrecta", span);
+        } else if !matches!(found[0], Type::Array(_) | Type::Error) {
+            self.type_error(
+                "E2019",
+                format!("`len` requiere un arreglo; se encontró {:?}", found[0]),
+                arguments[0].span,
+            );
+        }
+    }
+
+    fn index_element(
+        &mut self,
+        object: &Type,
+        index: &Type,
+        index_expression: &Expr,
+        span: Span,
+    ) -> Type {
+        let Type::Array(element) = object else {
+            if *object != Type::Error {
+                self.type_error(
+                    "E2016",
+                    format!("solo se puede indexar un arreglo; se encontró {object:?}"),
+                    span,
+                );
+            }
+            return Type::Error;
+        };
+        if !self.assignable(&Type::Int, index, index_expression.id) {
+            self.type_error(
+                "E2017",
+                format!("el índice debe ser int; se encontró {index:?}"),
+                index_expression.span,
+            );
+        }
+        (**element).clone()
+    }
+
+    fn array_root_mutable(&mut self, expression: &Expr) -> Option<(String, Span)> {
+        match &expression.kind {
+            ExprKind::Name(name) => {
+                let symbol = &self.symbols[self.lookup(name)?.0];
+                // Arrays are references: a parameter cannot be rebound, but the
+                // elements it points to stay writable (there are no `mut` parameters).
+                (!symbol.mutable && symbol.kind != SymbolKind::Parameter)
+                    .then(|| (name.clone(), symbol.declaration_span))
+            }
+            ExprKind::Member { object, name } => {
+                let class_name = match self.types.get(&object.id)? {
+                    Type::Class(class) | Type::ClassObject(class) => class.clone(),
+                    _ => return None,
+                };
+                let field = self.classes.get(&class_name)?.fields.get(name)?;
+                (!field.mutable).then(|| (name.clone(), field.declaration_span))
+            }
+            ExprKind::Index { object, .. } => self.array_root_mutable(object),
+            _ => None,
+        }
     }
 
     fn check_arguments(
@@ -1058,6 +1185,31 @@ impl Analyzer {
             }
             self.types.insert(target.id, target_type.clone());
             return target_type;
+        }
+        if let ExprKind::Index { object, index } = &target.kind {
+            self.evaluate(object);
+            self.evaluate(index);
+            let index_type = self.operand(frame, index);
+            let object_type = self.operand(frame, object);
+            let value_type = self.operand(frame, value);
+            let element = self.index_element(&object_type, &index_type, index, target.span);
+            if let Some((name, declaration)) = self.array_root_mutable(object) {
+                self.related_error(
+                    "E2003",
+                    format!("`{name}` es inmutable"),
+                    target.span,
+                    declaration,
+                );
+            }
+            if !self.assignable(&element, &value_type, value.id) {
+                self.type_error(
+                    "E2005",
+                    format!("no se puede asignar {value_type:?} a {element:?}"),
+                    span,
+                );
+            }
+            self.types.insert(target.id, element.clone());
+            return element;
         }
         let value_type = self.operand(frame, value);
         let ExprKind::Name(name) = &target.kind else {
@@ -1284,6 +1436,17 @@ impl Analyzer {
         false
     }
     fn resolve_type(&mut self, name: &TypeName) -> Type {
+        if let Some(inner) = name
+            .name
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let element = self.resolve_type(&TypeName {
+                name: inner.to_owned(),
+                span: name.span,
+            });
+            return Type::Array(Box::new(element));
+        }
         match name.name.as_str() {
             "byte" => Type::Byte,
             "short" => Type::Short,

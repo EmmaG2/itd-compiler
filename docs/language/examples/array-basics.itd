@@ -1,0 +1,11 @@
+let mut scores: [int] := [4, 8, 6];
+scores[1] = 10;
+
+let mut total := 0;
+each score in scores {
+    total = total + score;
+}
+
+print(to_string(len(scores)));
+print(to_string(scores[1]));
+print(to_string(total));

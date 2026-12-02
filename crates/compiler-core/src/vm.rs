@@ -28,6 +28,7 @@ struct Vm<'a> {
     frames: Vec<Frame>,
     globals: Vec<Option<Value>>,
     heap: Vec<Object>,
+    arrays: Vec<Vec<Value>>,
     statics: Vec<Vec<Option<Value>>>,
     output: String,
     limits: RuntimeLimits,
@@ -58,6 +59,7 @@ pub fn execute(
         }],
         globals: vec![None; chunk.globals],
         heap: Vec::new(),
+        arrays: Vec::new(),
         statics: chunk
             .classes
             .iter()
@@ -112,6 +114,44 @@ impl Vm<'_> {
             .ok_or_else(|| error("E5003", "límite de instrucciones excedido", span))?;
         Ok(())
     }
+    fn reserve_object(&self, span: Span) -> Result<(), Diagnostic> {
+        if self.heap.len() + self.arrays.len() >= self.limits.heap_objects {
+            return Err(error("E5005", "límite de objetos excedido", span));
+        }
+        Ok(())
+    }
+    fn new_array(&mut self, values: Vec<Value>, span: Span) -> Result<(), Diagnostic> {
+        self.reserve_object(span)?;
+        if values.len() > self.limits.array_length {
+            return Err(error(
+                "E5005",
+                "límite de longitud de arreglo excedido",
+                span,
+            ));
+        }
+        self.arrays.push(values);
+        self.stack.push(Value::Array(self.arrays.len() - 1));
+        Ok(())
+    }
+    fn element_slot(
+        &self,
+        array: Value,
+        index: Value,
+        span: Span,
+    ) -> Result<(usize, usize), Diagnostic> {
+        let (Value::Array(handle), Value::Int(index)) = (array, index) else {
+            return Err(error("E4000", "indexación inválida", span));
+        };
+        let length = self
+            .arrays
+            .get(handle)
+            .ok_or_else(|| error("E4000", "arreglo inválido", span))?
+            .len();
+        match usize::try_from(index) {
+            Ok(position) if position < length => Ok((handle, position)),
+            _ => Err(error("E4006", "índice fuera de rango", span)),
+        }
+    }
     fn call(&mut self, count: usize, span: Span) -> Result<(), Diagnostic> {
         let start = self
             .stack
@@ -156,9 +196,7 @@ impl Vm<'_> {
             return Err(error("E4004", "límite de recursión excedido", span));
         }
         let receiver = if let Some(class) = f.constructor {
-            if self.heap.len() >= self.limits.heap_objects {
-                return Err(error("E5005", "límite de objetos excedido", span));
-            }
+            self.reserve_object(span)?;
             let handle = self.heap.len();
             self.heap.push(Object {
                 class,
@@ -311,6 +349,56 @@ impl Vm<'_> {
                     let value = self.pop(span)?;
                     self.statics[*class][*field] = Some(value.clone());
                     self.stack.push(value);
+                }
+                Instruction::NewArray(count) => {
+                    let start = self
+                        .stack
+                        .len()
+                        .checked_sub(*count)
+                        .ok_or_else(|| error("E5002", "pila vacía", span))?;
+                    let values = self.stack.split_off(start);
+                    self.new_array(values, span)?;
+                }
+                Instruction::RepeatArray => {
+                    let Value::Int(count) = self.pop(span)? else {
+                        return Err(error("E4000", "el tamaño no es int", span));
+                    };
+                    let value = self.pop(span)?;
+                    let count = usize::try_from(count)
+                        .map_err(|_| error("E4007", "tamaño de arreglo negativo", span))?;
+                    if count > self.limits.array_length {
+                        return Err(error(
+                            "E5005",
+                            "límite de longitud de arreglo excedido",
+                            span,
+                        ));
+                    }
+                    self.new_array(vec![value; count], span)?;
+                }
+                Instruction::GetIndex => {
+                    let index = self.pop(span)?;
+                    let array = self.pop(span)?;
+                    let (handle, position) = self.element_slot(array, index, span)?;
+                    self.stack.push(self.arrays[handle][position].clone());
+                }
+                Instruction::SetIndex => {
+                    let index = self.pop(span)?;
+                    let array = self.pop(span)?;
+                    let value = self.pop(span)?;
+                    let (handle, position) = self.element_slot(array, index, span)?;
+                    self.arrays[handle][position] = value.clone();
+                    self.stack.push(value);
+                }
+                Instruction::ArrayLen => {
+                    let Value::Array(handle) = self.pop(span)? else {
+                        return Err(error("E4000", "el valor no es un arreglo", span));
+                    };
+                    let length = self
+                        .arrays
+                        .get(handle)
+                        .ok_or_else(|| error("E4000", "arreglo inválido", span))?
+                        .len();
+                    self.stack.push(Value::Int(length as i64));
                 }
                 Instruction::Return => {
                     let value = self.pop(span)?;

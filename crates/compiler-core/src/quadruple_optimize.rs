@@ -144,6 +144,107 @@ fn rewrite(
                 }
             }
         }
+        Operation::Eq {
+            left,
+            right,
+            result,
+        }
+        | Operation::Ne {
+            left,
+            right,
+            result,
+        }
+        | Operation::Lt {
+            left,
+            right,
+            result,
+        }
+        | Operation::Le {
+            left,
+            right,
+            result,
+        }
+        | Operation::Gt {
+            left,
+            right,
+            result,
+        } => {
+            let left = operand(*left, values);
+            let right = operand(*right, values);
+            let folded = match (left, right) {
+                (Operand::I32(a), Operand::I32(b)) => Some(match operation {
+                    Operation::Eq { .. } => a == b,
+                    Operation::Ne { .. } => a != b,
+                    Operation::Lt { .. } => a < b,
+                    Operation::Le { .. } => a <= b,
+                    _ => a > b,
+                }),
+                (Operand::Bool(a), Operand::Bool(b)) => match operation {
+                    Operation::Eq { .. } => Some(a == b),
+                    Operation::Ne { .. } => Some(a != b),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(value) = folded {
+                let source = Operand::Bool(value);
+                record_copy(values, *result, source);
+                Operation::Copy {
+                    source,
+                    result: *result,
+                }
+            } else {
+                values.remove(&result.index);
+                let result = *result;
+                match operation {
+                    Operation::Eq { .. } => Operation::Eq {
+                        left,
+                        right,
+                        result,
+                    },
+                    Operation::Ne { .. } => Operation::Ne {
+                        left,
+                        right,
+                        result,
+                    },
+                    Operation::Lt { .. } => Operation::Lt {
+                        left,
+                        right,
+                        result,
+                    },
+                    Operation::Le { .. } => Operation::Le {
+                        left,
+                        right,
+                        result,
+                    },
+                    _ => Operation::Gt {
+                        left,
+                        right,
+                        result,
+                    },
+                }
+            }
+        }
+        Operation::Not {
+            operand: value,
+            result,
+        } => {
+            let value = operand(*value, values);
+            if let Operand::Bool(value) = value {
+                let source = Operand::Bool(!value);
+                record_copy(values, *result, source);
+                Operation::Copy {
+                    source,
+                    result: *result,
+                }
+            } else {
+                values.remove(&result.index);
+                Operation::Not {
+                    operand: value,
+                    result: *result,
+                }
+            }
+        }
         Operation::JumpIfFalse { condition, target } => {
             let condition = operand(*condition, values);
             // Both successors start distinct basic blocks. Even the immediate
@@ -389,6 +490,14 @@ fn operands(operation: &Operation) -> Vec<Operand> {
         Operation::SetField { owner, value, .. } => vec![*owner, *value],
         Operation::SetStatic { value, .. } => vec![*value],
         Operation::BindMethod { receiver, .. } => vec![*receiver],
+        Operation::NewArray { len, fill, .. } => vec![*len, *fill],
+        Operation::GetIndex { array, index, .. } => vec![*array, *index],
+        Operation::SetIndex {
+            array,
+            index,
+            value,
+        } => vec![*array, *index, *value],
+        Operation::ArrayLen { array, .. } => vec![*array],
         Operation::Call {
             target: crate::quadruple::CallTarget::BoundMethod(method),
             ..
@@ -439,7 +548,10 @@ fn results(operation: &Operation) -> Vec<Temporary> {
         | Operation::I32ToF64 { result, .. }
         | Operation::GetField { result, .. }
         | Operation::GetStatic { result, .. }
-        | Operation::BindMethod { result, .. } => vec![*result],
+        | Operation::BindMethod { result, .. }
+        | Operation::NewArray { result, .. }
+        | Operation::GetIndex { result, .. }
+        | Operation::ArrayLen { result, .. } => vec![*result],
         Operation::Call {
             result: Some(result),
             ..

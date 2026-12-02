@@ -13,7 +13,7 @@ fn errors_do_not_contaminate_following_expressions() {
     let result = analyze("missing + true; 1[false]; let answer: long := 2i8 + 3i16; !false;");
     let semantic = result.semantic.unwrap();
     assert!(semantic.diagnostics.iter().any(|d| d.code == "E2002"));
-    assert!(semantic.diagnostics.iter().any(|d| d.code == "E2015"));
+    assert!(semantic.diagnostics.iter().any(|d| d.code == "E2016"));
     assert!(!semantic.diagnostics.iter().any(|d| d.code == "E2099"));
     assert!(
         semantic

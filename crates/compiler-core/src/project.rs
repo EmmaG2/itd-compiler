@@ -412,6 +412,7 @@ fn qualify_type(ty: &mut Type, module: &str) {
             }
             qualify_type(result, module);
         }
+        Type::Array(element) => qualify_type(element, module),
         _ => {}
     }
 }

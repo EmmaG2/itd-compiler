@@ -628,6 +628,25 @@ impl<'a> AstBuilder<'a> {
                 self.expr(&id, "condition", condition);
                 self.stmt(&id, "body", body);
             }
+            Stmt::Each {
+                name,
+                iterable,
+                body,
+                span,
+                ..
+            } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "Each",
+                    format!("each {name}"),
+                    Some(*span),
+                ) else {
+                    return;
+                };
+                self.expr(&id, "iterable", iterable);
+                self.stmt(&id, "body", body);
+            }
             Stmt::Break { span } => {
                 self.push(
                     Some(parent),
@@ -812,6 +831,33 @@ impl<'a> AstBuilder<'a> {
                     return;
                 };
                 self.expr(&id, "object", object);
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "ArrayLiteral",
+                    "[…]".to_owned(),
+                    Some(value.span),
+                ) else {
+                    return;
+                };
+                for element in elements {
+                    self.expr(&id, "element", element);
+                }
+            }
+            ExprKind::ArrayRepeat { value: item, count } => {
+                let Some(id) = self.push(
+                    Some(parent),
+                    Some(relation),
+                    "ArrayRepeat",
+                    "[;]".to_owned(),
+                    Some(value.span),
+                ) else {
+                    return;
+                };
+                self.expr(&id, "value", item);
+                self.expr(&id, "count", count);
             }
             ExprKind::Index { object, index } => {
                 let Some(id) = self.push(

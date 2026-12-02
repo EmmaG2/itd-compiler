@@ -7,8 +7,8 @@ use crate::{
     },
     diagnostic::{Diagnostic, Severity},
     quadruple::{
-        self, CallSiteId, CallTarget, Class, ClassId, Field, FieldId, Function, FunctionId,
-        LabelId, LocalSlot, Operand, Operation, Parameter, Quadruple, QuadrupleProgram,
+        self, ArrayElement, CallSiteId, CallTarget, Class, ClassId, Field, FieldId, Function,
+        FunctionId, LabelId, LocalSlot, Operand, Operation, Parameter, Quadruple, QuadrupleProgram,
         RuntimeFunction, RuntimeFunctionId, Signature, Static, StaticId, Temporary, ValueType,
     },
     semantic::{SemanticResult, SymbolId, Type},
@@ -333,6 +333,7 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.reset(id);
+        self.next_slot = function.parameters.len();
         if let Some(class) = class {
             let class_id = self.classes[&class.name];
             for member in &class.members {
@@ -367,7 +368,6 @@ impl<'a> Lowerer<'a> {
                 let slot = LocalSlot { index, ty };
                 self.declare_slot(slot);
                 self.slots.insert(symbol, slot);
-                self.next_slot = index + 1;
             }
         }
         self.statement(&function.body);
@@ -378,6 +378,15 @@ impl<'a> Lowerer<'a> {
         {
             self.emit(Operation::Return(None), function.span);
         }
+    }
+    fn ends_with_terminator(&self) -> bool {
+        matches!(
+            self.ir.functions[self.current.0]
+                .code
+                .last()
+                .map(|quad| &quad.operation),
+            Some(Operation::Jump(_) | Operation::Return(_) | Operation::Halt)
+        )
     }
     fn reset(&mut self, id: FunctionId) {
         self.current = id;
@@ -413,7 +422,30 @@ impl<'a> Lowerer<'a> {
             receiver,
         })
     }
+    fn array_type(&mut self, element: ValueType, span: Span) -> Option<ValueType> {
+        let element = match element {
+            ValueType::I32 => ArrayElement::I32,
+            ValueType::F64 => ArrayElement::F64,
+            ValueType::Bool => ArrayElement::Bool,
+            _ => {
+                self.error(
+                    "E7101",
+                    "los arreglos nativos solo admiten elementos int, decimal y bool",
+                    span,
+                );
+                return None;
+            }
+        };
+        Some(ValueType::Array(element))
+    }
     fn ty(&mut self, name: &str, span: Span) -> Option<ValueType> {
+        if let Some(inner) = name
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let element = self.ty(inner, span)?;
+            return self.array_type(element, span);
+        }
         match name {
             "int" => Some(ValueType::I32),
             "decimal" => Some(ValueType::F64),
@@ -496,7 +528,6 @@ impl<'a> Lowerer<'a> {
                     return;
                 };
                 let otherwise = self.label();
-                let end = self.label();
                 self.emit(
                     Operation::JumpIfFalse {
                         condition,
@@ -505,12 +536,17 @@ impl<'a> Lowerer<'a> {
                     *span,
                 );
                 self.statement(then_branch);
-                self.emit(Operation::Jump(end), *span);
-                self.emit(Operation::Label(otherwise), *span);
                 if let Some(branch) = else_branch {
+                    let end = self.label();
+                    if !self.ends_with_terminator() {
+                        self.emit(Operation::Jump(end), *span);
+                    }
+                    self.emit(Operation::Label(otherwise), *span);
                     self.statement(branch);
+                    self.emit(Operation::Label(end), *span);
+                } else {
+                    self.emit(Operation::Label(otherwise), *span);
                 }
-                self.emit(Operation::Label(end), *span);
             }
             Stmt::While {
                 condition,
@@ -533,9 +569,18 @@ impl<'a> Lowerer<'a> {
                 self.loops.push((start, end));
                 self.statement(body);
                 self.loops.pop();
-                self.emit(Operation::Jump(start), *span);
+                if !self.ends_with_terminator() {
+                    self.emit(Operation::Jump(start), *span);
+                }
                 self.emit(Operation::Label(end), *span);
             }
+            Stmt::Each {
+                name,
+                name_span,
+                iterable,
+                body,
+                span,
+            } => self.each(name, *name_span, iterable, body, *span),
             Stmt::Break { span } => {
                 if let Some((_, end)) = self.loops.last() {
                     self.emit(Operation::Jump(*end), *span);
@@ -547,6 +592,184 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+    }
+    fn hidden_slot(&mut self, ty: ValueType) -> LocalSlot {
+        let slot = LocalSlot {
+            index: self.next_slot,
+            ty,
+        };
+        self.next_slot += 1;
+        self.declare_slot(slot);
+        slot
+    }
+    fn load_slot(&mut self, slot: LocalSlot, span: Span) -> Operand {
+        let result = self.temp(slot.ty);
+        self.emit(
+            Operation::LoadLocal {
+                local: slot,
+                result,
+            },
+            span,
+        );
+        Operand::Temporary(result)
+    }
+    fn each(&mut self, name: &str, name_span: Span, iterable: &Expr, body: &Stmt, span: Span) {
+        let Some(symbol) = self.symbol(name, name_span) else {
+            return;
+        };
+        let Some(array) = self.expr(iterable) else {
+            return;
+        };
+        let Some(element) = array.ty().array_element() else {
+            self.error("E7101", "each requiere un arreglo nativo", iterable.span);
+            return;
+        };
+        let array_slot = self.hidden_slot(array.ty());
+        let index_slot = self.hidden_slot(ValueType::I32);
+        let variable = self.hidden_slot(element.value_type());
+        self.slots.insert(symbol, variable);
+        self.emit(
+            Operation::StoreLocal {
+                local: array_slot,
+                value: array,
+            },
+            span,
+        );
+        self.emit(
+            Operation::StoreLocal {
+                local: index_slot,
+                value: Operand::I32(0),
+            },
+            span,
+        );
+        let (start, increment, end) = (self.label(), self.label(), self.label());
+        self.emit(Operation::Label(start), span);
+        let index = self.load_slot(index_slot, span);
+        let held = self.load_slot(array_slot, span);
+        let length = self.temp(ValueType::I32);
+        self.emit(
+            Operation::ArrayLen {
+                array: held,
+                result: length,
+            },
+            span,
+        );
+        let inside = self.temp(ValueType::Bool);
+        self.emit(
+            Operation::Lt {
+                left: index,
+                right: Operand::Temporary(length),
+                result: inside,
+            },
+            span,
+        );
+        self.emit(
+            Operation::JumpIfFalse {
+                condition: Operand::Temporary(inside),
+                target: end,
+            },
+            span,
+        );
+        let held = self.load_slot(array_slot, span);
+        let index = self.load_slot(index_slot, span);
+        let item = self.temp(element.value_type());
+        self.emit(
+            Operation::GetIndex {
+                array: held,
+                index,
+                result: item,
+            },
+            span,
+        );
+        self.emit(
+            Operation::StoreLocal {
+                local: variable,
+                value: Operand::Temporary(item),
+            },
+            span,
+        );
+        self.loops.push((increment, end));
+        self.statement(body);
+        self.loops.pop();
+        self.emit(Operation::Label(increment), span);
+        let index = self.load_slot(index_slot, span);
+        let next = self.temp(ValueType::I32);
+        self.emit(
+            Operation::Add {
+                left: index,
+                right: Operand::I32(1),
+                result: next,
+            },
+            span,
+        );
+        self.emit(
+            Operation::StoreLocal {
+                local: index_slot,
+                value: Operand::Temporary(next),
+            },
+            span,
+        );
+        self.emit(Operation::Jump(start), span);
+        self.emit(Operation::Label(end), span);
+    }
+    fn array_element(&mut self, array: Operand, span: Span) -> Option<ArrayElement> {
+        let element = array.ty().array_element();
+        if element.is_none() {
+            self.error("E7101", "se esperaba un arreglo nativo", span);
+        }
+        element
+    }
+    fn index_operands(&mut self, object: &Expr, index: &Expr) -> Option<(Operand, Operand)> {
+        let array = self.expr(object)?;
+        let index = self.expr(index)?;
+        Some((array, index))
+    }
+    fn array_literal(&mut self, expr: &Expr, elements: &[Expr]) -> Option<Operand> {
+        let mut values = Vec::with_capacity(elements.len());
+        for element in elements {
+            values.push(self.expr(element)?);
+        }
+        let ty = match self.semantic.types.get(&expr.id).cloned()? {
+            Type::Array(element) => {
+                let element = self.value_type(&element, expr.span)?;
+                self.array_type(element, expr.span)?
+            }
+            _ => return None,
+        };
+        let element = ty.array_element()?;
+        let values = values
+            .into_iter()
+            .zip(elements)
+            .map(|(value, source)| self.coerce(value, element.value_type(), source.span))
+            .collect::<Option<Vec<_>>>()?;
+        let result = self.temp(ty);
+        self.emit(
+            Operation::NewArray {
+                len: Operand::I32(values.len() as i32),
+                fill: element.zero(),
+                result,
+            },
+            expr.span,
+        );
+        for (position, value) in values.into_iter().enumerate() {
+            self.emit(
+                Operation::SetIndex {
+                    array: Operand::Temporary(result),
+                    index: Operand::I32(position as i32),
+                    value,
+                },
+                expr.span,
+            );
+        }
+        Some(Operand::Temporary(result))
+    }
+    fn array_repeat(&mut self, expr: &Expr, value: &Expr, count: &Expr) -> Option<Operand> {
+        let fill = self.expr(value)?;
+        let len = self.expr(count)?;
+        let ty = self.array_type(fill.ty(), expr.span)?;
+        let result = self.temp(ty);
+        self.emit(Operation::NewArray { len, fill, result }, expr.span);
+        Some(Operand::Temporary(result))
     }
     fn expr(&mut self, expr: &Expr) -> Option<Operand> {
         match &expr.kind {
@@ -597,6 +820,20 @@ impl<'a> Lowerer<'a> {
                 if let ExprKind::Member { object, name } = &target.kind {
                     return self.store_member(object, name, value, target.span);
                 }
+                if let ExprKind::Index { object, index } = &target.kind {
+                    let (array, index) = self.index_operands(object, index)?;
+                    let element = self.array_element(array, target.span)?;
+                    let value = self.coerce(value, element.value_type(), target.span)?;
+                    self.emit(
+                        Operation::SetIndex {
+                            array,
+                            index,
+                            value,
+                        },
+                        expr.span,
+                    );
+                    return Some(value);
+                }
                 let symbol = self.resolution(target)?;
                 let Some(slot) = self.slots.get(&symbol).copied() else {
                     self.error("E7101", "destino sin almacenamiento", target.span);
@@ -636,14 +873,22 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Member { object, name } => self.member(object, name, expr.span),
             ExprKind::Call { callee, arguments } => self.call(callee, arguments, expr.span),
-            _ => {
-                self.error(
-                    "E7101",
-                    "expresión todavía no compatible con cuádruplos",
+            ExprKind::Index { object, index } => {
+                let (array, index) = self.index_operands(object, index)?;
+                let element = self.array_element(array, expr.span)?;
+                let result = self.temp(element.value_type());
+                self.emit(
+                    Operation::GetIndex {
+                        array,
+                        index,
+                        result,
+                    },
                     expr.span,
                 );
-                None
+                Some(Operand::Temporary(result))
             }
+            ExprKind::ArrayLiteral { elements } => self.array_literal(expr, elements),
+            ExprKind::ArrayRepeat { value, count } => self.array_repeat(expr, value, count),
         }
     }
     fn literal(&mut self, literal: &Literal, expr: &Expr) -> Option<Operand> {
@@ -838,7 +1083,20 @@ impl<'a> Lowerer<'a> {
             }
         }
     }
+    fn is_len_builtin(&self, callee: &Expr) -> bool {
+        matches!(&callee.kind, ExprKind::Name(name) if name == "len")
+            && self.resolution(callee).is_some_and(|symbol| {
+                !self.functions.contains_key(&symbol) && !self.slots.contains_key(&symbol)
+            })
+    }
     fn call(&mut self, callee: &Expr, arguments: &[Expr], span: Span) -> Option<Operand> {
+        if self.is_len_builtin(callee) {
+            let array = self.expr(&arguments[0])?;
+            self.array_element(array, span)?;
+            let result = self.temp(ValueType::I32);
+            self.emit(Operation::ArrayLen { array, result }, span);
+            return Some(Operand::Temporary(result));
+        }
         let (target, receiver, signature, return_type) = match &callee.kind {
             ExprKind::Name(_)
                 if matches!(
@@ -1049,6 +1307,14 @@ impl<'a> Lowerer<'a> {
             self.error("E7101", "el exponente debe ser un int no negativo", span);
             return None;
         }
+        if matches!(op, BinaryOp::Power | BinaryOp::Remainder) && ty == ValueType::F64 {
+            self.error(
+                "E7101",
+                "las operaciones ** y % sobre decimal no son compatibles con el backend nativo",
+                span,
+            );
+            return None;
+        }
         let result = self.temp(ty);
         let operation = match op {
             BinaryOp::Add => Operation::Add {
@@ -1130,7 +1396,6 @@ impl<'a> Lowerer<'a> {
         };
         self.next_slot += 1;
         self.declare_slot(slot);
-        let skip = self.label();
         let end = self.label();
         self.emit(
             Operation::StoreLocal {
@@ -1143,7 +1408,7 @@ impl<'a> Lowerer<'a> {
             self.emit(
                 Operation::JumpIfFalse {
                     condition: left,
-                    target: skip,
+                    target: end,
                 },
                 span,
             );
@@ -1159,7 +1424,7 @@ impl<'a> Lowerer<'a> {
             self.emit(
                 Operation::JumpIfFalse {
                     condition: Operand::Temporary(not),
-                    target: skip,
+                    target: end,
                 },
                 span,
             );
@@ -1172,8 +1437,6 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
-        self.emit(Operation::Jump(end), span);
-        self.emit(Operation::Label(skip), span);
         self.emit(Operation::Label(end), span);
         let result = self.temp(ValueType::Bool);
         self.emit(
@@ -1191,6 +1454,10 @@ impl<'a> Lowerer<'a> {
             Type::Decimal => Some(ValueType::F64),
             Type::Bool => Some(ValueType::Bool),
             Type::Str => Some(ValueType::Str),
+            Type::Array(element) => {
+                let element = self.value_type(element, span)?;
+                self.array_type(element, span)
+            }
             Type::Class(name) => self
                 .classes
                 .get(name)

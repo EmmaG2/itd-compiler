@@ -8,7 +8,7 @@ Las tablas didácticas de más abajo conservan la propuesta de 31 operaciones y 
 
 ## Inventario actual de la IR nativa
 
-Estas son **todas las 30 variantes** de `Operation` definidas en [`quadruple.rs`](crates/compiler-core/src/quadruple.rs). Las formas indican los campos reales de cada variante; `t` es un temporal tipado, `v` un `Operand`, `L` una etiqueta, `local` un slot resuelto y `call` un identificador de sitio de llamada. Cada `Quadruple` también lleva un `Span` fuente. El optimizador puede sustituir o quitar instrucciones, por lo que un programa concreto no necesariamente contiene todas las variantes.
+Estas son **todas las 34 variantes** de `Operation` definidas en [`quadruple.rs`](crates/compiler-core/src/quadruple.rs). Las formas indican los campos reales de cada variante; `t` es un temporal tipado, `v` un `Operand`, `L` una etiqueta, `local` un slot resuelto y `call` un identificador de sitio de llamada. Cada `Quadruple` también lleva un `Span` fuente. El optimizador puede sustituir o quitar instrucciones, por lo que un programa concreto no necesariamente contiene todas las variantes.
 
 - **Aritmética binaria (6):** `Add { left: v, right: v, result: t }`, `Sub { … }`, `Mul { … }`, `Div { … }`, `Mod { … }`, `Pow { … }`. Suma, resta, producto, división, resto y potencia.
 - **Unarias (2):** `Neg { operand: v, result: t }`, `Not { operand: v, result: t }`. Negación numérica y lógica.
@@ -17,9 +17,10 @@ Estas son **todas las 30 variantes** de `Operation` definidas en [`quadruple.rs`
 - **Control de flujo (3):** `Label(L)`, `Jump(L)`, `JumpIfFalse { condition: v, target: L }`. Destino y saltos condicional o incondicional.
 - **Llamadas (3):** `Param { call, index, value: v }`, `Call { call, target, result: Option<t> }`, `Return(Option<v>)`. Argumento por posición, invocación y retorno opcional.
 - **Miembros (5):** `GetField { owner: v, field, result: t }`, `SetField { owner: v, field, value: v }`, `GetStatic { static_, result: t }`, `SetStatic { static_, value: v }`, `BindMethod { receiver: v, method, result: t }`. Campos y métodos enlazados.
+- **Arreglos (4):** `NewArray { len: v, fill: v, result: t }`, `GetIndex { array: v, index: v, result: t }`, `SetIndex { array: v, index: v, value: v }`, `ArrayLen { array: v, result: t }`. Creación con tamaño y valor de relleno, lectura y escritura por posición y longitud. Un literal `[a, b]` baja a `NewArray` con relleno cero y un `SetIndex` por elemento; `[v; n]` baja a un único `NewArray`.
 - **Terminación (2):** `Halt`, `Trap(Diagnostic)`. Fin de la función principal y error diferido con diagnóstico.
 
-Los operandos reales son `I32`, `F64`, `Bool`, `String`, `Receiver`, `Parameter` y `Temporary`. Los tipos de valor de esta IR son `I32`, `F64`, `Bool`, `Str`, `Object`, `BoundMethod` y `Void`. `Call.target` distingue `Function`, `Constructor`, `Runtime` y `BoundMethod`; las firmas, clases, campos, estáticos y cadenas residen en la metadata de `QuadrupleProgram`, no son cuádruplos adicionales.
+Los operandos reales son `I32`, `F64`, `Bool`, `String`, `Receiver`, `Parameter` y `Temporary`. Los tipos de valor de esta IR son `I32`, `F64`, `Bool`, `Str`, `Object`, `BoundMethod`, `Array` (elementos `I32`, `F64` o `Bool`) y `Void`. `Call.target` distingue `Function`, `Constructor`, `Runtime` y `BoundMethod`; las firmas, clases, campos, estáticos y cadenas residen en la metadata de `QuadrupleProgram`, no son cuádruplos adicionales.
 
 **Diferencias con las tablas didácticas:** no existen variantes `Pos`, `Ge`, `JumpIfTrue` ni `Cast` genérico; el lowering representa esas formas con otras instrucciones o, si exceden el subconjunto nativo, las rechaza. En cambio, `LoadLocal`, `StoreLocal` e `I32ToF64` son variantes reales que las tablas generales no enumeran por separado. La presencia de `Mod` y `Pow` en la IR tampoco promete emisión ARM64 para sus versiones decimales: el emisor las rechaza. Véase [alcance ARM64](docs/language/arm64.md).
 
@@ -104,6 +105,8 @@ Ejemplo ITD: `-5;`. Acepta `N` y devuelve el mismo tipo. La negación debe compr
 | Operación | Argumento 1 | Argumento 2 | Resultado |
 | --------- | ----------- | ----------- | --------- |
 | NEG       | 5           | —           | t1: int   |
+
+Nota de implementación: el lowering nativo pliega `-5` a la constante `i32` `-5` y no emite `NEG`. `NEG` aparece solo cuando el operando no es un literal numérico; el emisor lo verifica con un trap si el operando es el mínimo `i32`.
 
 ### 9. NOT — negación lógica
 
@@ -222,6 +225,8 @@ Ejemplo ITD: `true or false;`. Permite omitir el segundo operando. Acepta `bool`
 | ------------ | ----------- | ----------- | --------- |
 | JUMP_IF_TRUE | true        | —           | L_end     |
 
+Nota de implementación: la IR nativa no tiene `JUMP_IF_TRUE`. `or` se lowerea como `NOT` seguido de `JUMP_IF_FALSE` hacia la etiqueta de unión.
+
 ## Funciones y llamadas
 
 Cada función tiene su propia lista de cuádruplos y metadata de parámetros, retorno y receptor. No se añaden operaciones `FUNC` o `END_FUNC`. Los parámetros formales se asignan al entrar a la función según esa metadata.
@@ -334,16 +339,18 @@ Ejemplo ITD: `if false { 999999999999999999999999; }`. Un literal que no puede m
 | --------- | -------------------------------------- | ----------- | --------- |
 | TRAP      | diagnóstico del literal fuera de rango | —           | —         |
 
+Nota de implementación: el lowering actual no produce `TRAP`; un literal `int` fuera del rango `i32` o un `decimal` inválido es un error de compilación (`E7102`). Las comprobaciones de desbordamiento, división por cero y exponente negativo son dinámicas y las emite directamente el ensamblador (salto a `_itd_trap`), no filas de la IR. La variante `Trap` existe para IR construida a mano.
+
 El argumento 1 es un diagnóstico con código, mensaje y ubicación, no un valor ITD; no hay resultado. No reemplaza errores léxicos, sintácticos o semánticos que bloquean la compilación. Las operaciones como `DIV` y `CAST` también pueden fallar por sí mismas durante la ejecución.
 
 ## Reglas de traducción y validación
 
 1. **Precedencia:** `let x := 2 + 3 * 4;` genera `(MUL, 3, 4, t1)`, `(ADD, 2, t1, t2)` y `(COPY, t2, —, x)`, en ese orden. El AST determina la agrupación; no se vuelve a analizar texto.
-2. **Cortocircuito:** para `A and B`, evaluar `A`, copiarlo a `t`, saltar a `L_end` si `t` es falso, evaluar `B`, copiarlo a `t` y emitir `LABEL L_end`. Para `or`, usar `JUMP_IF_TRUE`. `A` y `B` son metanotación de expresiones booleanas: no se generan operaciones ansiosas `AND`/`OR`.
+2. **Cortocircuito:** para `A and B`, evaluar `A`, copiarlo a `t`, saltar a `L_end` si `t` es falso, evaluar `B`, copiarlo a `t` y emitir `LABEL L_end`. Para `or`, usar `JUMP_IF_TRUE` (en la IR nativa: `NOT` + `JUMP_IF_FALSE`). La unión usa una sola etiqueta y el resultado viaja por un `LocalSlot` booleano. `A` y `B` son metanotación de expresiones booleanas: no se generan operaciones ansiosas `AND`/`OR`.
 3. **Efectos y temporales:** una lectura cuyo valor deba sobrevivir a una llamada o asignación se captura antes de esa operación. Por ejemplo, en `x + change()`, conservar el valor original de `x` antes de llamar a `change`. No sustituir valores capturados por lecturas posteriores.
 4. **Tipos y errores:** reutilizar las resoluciones, tipos y coerciones del análisis semántico. En la VM, `decimal` conserva representación decimal exacta y no pasa por `f64`; en el backend ARM64 opt-in, `decimal` **sí** se representa como `f64` IEEE-754, con sus puntos de redondeo y diferencias de resultado. Ambos flujos conservan las comprobaciones correspondientes a sus tipos. No adelantar una operación que pueda fallar fuera de su rama ni convertir errores de ejecución en fallos incondicionales de compilación.
 5. **Estructura:** verificar etiquetas existentes y locales a cada función, tipos de operandos, temporales inicializados en todas las rutas de lectura, receptores, campos, aridad y grupos `PARAM`/`CALL`. La propuesta didáctica no exige SSA; la IR nativa actual sí exige que cada índice temporal se defina una sola vez, mientras los `LocalSlot` mutables sirven de punto de unión entre ramas de cortocircuito.
-6. **Alcance:** declaraciones de módulos, clases y traits producen metadata y enlaces, no una operación por palabra de la gramática. Los inicializadores sí producen instrucciones. La indexación y `each` no son ejecutables actualmente; no se inventan operaciones para habilitarlos.
+6. **Alcance:** declaraciones de módulos, clases y traits producen metadata y enlaces, no una operación por palabra de la gramática. Los inicializadores sí producen instrucciones. La indexación, `len` y `each` se representan con `NEW_ARRAY`, `GET_INDEX`, `SET_INDEX` y `ARRAY_LEN`; `each` se baja a un bucle con dos slots ocultos (arreglo e índice) y `continue` apunta al incremento. En la tabla de la app `SET_INDEX` usa el orden de `SET_FIELD`: valor, índice, arreglo.
 
 ## Integración y referencias
 

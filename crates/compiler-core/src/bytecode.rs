@@ -33,6 +33,11 @@ pub enum Instruction {
     SetField(usize),
     GetStatic(usize, usize),
     SetStatic(usize, usize),
+    NewArray(usize),
+    RepeatArray,
+    GetIndex,
+    SetIndex,
+    ArrayLen,
     Trap(Diagnostic),
     Return,
     Halt,
@@ -96,6 +101,9 @@ pub fn compile(program: &Program, semantic: &SemanticResult) -> Result<Chunk, Di
 struct Loop {
     start: usize,
     breaks: Vec<usize>,
+    /// `each` loops increment their hidden index after the body, so `continue`
+    /// jumps are patched to that point instead of returning to `start`.
+    continues: Option<Vec<usize>>,
 }
 struct Compiler<'a> {
     semantic: &'a SemanticResult,
@@ -351,6 +359,11 @@ impl<'a> Compiler<'a> {
         self.locals.insert(id, slot);
         slot
     }
+    fn hidden_local(&mut self) -> usize {
+        let slot = self.chunk.functions[self.current].locals;
+        self.chunk.functions[self.current].locals += 1;
+        slot
+    }
     fn emit(&mut self, instruction: Instruction, span: Span) -> usize {
         let f = &mut self.chunk.functions[self.current];
         let offset = f.code.len();
@@ -362,6 +375,17 @@ impl<'a> Compiler<'a> {
         let id = self.chunk.constants.len();
         self.chunk.constants.push(value);
         self.emit(Instruction::Constant(id), span);
+    }
+    fn is_len_builtin(&self, callee: &Expr) -> bool {
+        let ExprKind::Name(name) = &callee.kind else {
+            return false;
+        };
+        name == "len"
+            && self.semantic.resolutions.get(&callee.id).is_some_and(|id| {
+                !self.functions.contains_key(id)
+                    && !self.globals.contains_key(id)
+                    && !self.locals.contains_key(id)
+            })
     }
     fn offset(&self) -> usize {
         self.chunk.functions[self.current].code.len()
@@ -440,6 +464,7 @@ impl<'a> Compiler<'a> {
                 self.loops.push(Loop {
                     start,
                     breaks: Vec::new(),
+                    continues: None,
                 });
                 self.statement(body)?;
                 self.emit(Instruction::Jump(start), span);
@@ -457,12 +482,62 @@ impl<'a> Compiler<'a> {
                     .push(jump);
             }
             Stmt::Continue { .. } => {
-                let start = self
+                let jump = self.emit(Instruction::Jump(0), span);
+                let current = self
                     .loops
-                    .last()
-                    .ok_or_else(|| error("E5001", "continue sin ciclo", span))?
-                    .start;
+                    .last_mut()
+                    .ok_or_else(|| error("E5001", "continue sin ciclo", span))?;
+                if let Some(continues) = &mut current.continues {
+                    continues.push(jump);
+                } else {
+                    let start = current.start;
+                    self.chunk.functions[self.current].code[jump] = Instruction::Jump(start);
+                }
+            }
+            Stmt::Each {
+                name,
+                name_span,
+                iterable,
+                body,
+                ..
+            } => {
+                let symbol = self.symbol(name, *name_span)?;
+                let element = self.local(symbol);
+                let array = self.hidden_local();
+                let index = self.hidden_local();
+                self.expression(iterable)?;
+                self.emit(Instruction::StoreLocal(array), iterable.span);
+                self.constant(Value::Int(0), span);
+                self.emit(Instruction::StoreLocal(index), span);
+                let start = self.offset();
+                self.emit(Instruction::LoadLocal(index), span);
+                self.emit(Instruction::LoadLocal(array), span);
+                self.emit(Instruction::ArrayLen, span);
+                self.emit(Instruction::Binary(BinaryOp::Less), span);
+                let end = self.emit(Instruction::JumpIfFalse(0), iterable.span);
+                self.emit(Instruction::LoadLocal(array), span);
+                self.emit(Instruction::LoadLocal(index), span);
+                self.emit(Instruction::GetIndex, span);
+                self.emit(Instruction::StoreLocal(element), span);
+                self.loops.push(Loop {
+                    start,
+                    breaks: Vec::new(),
+                    continues: Some(Vec::new()),
+                });
+                self.statement(body)?;
+                let finished = self.loops.pop().expect("compiler loop");
+                for jump in finished.continues.unwrap_or_default() {
+                    self.patch(jump);
+                }
+                self.emit(Instruction::LoadLocal(index), span);
+                self.constant(Value::Int(1), span);
+                self.emit(Instruction::Binary(BinaryOp::Add), span);
+                self.emit(Instruction::StoreLocal(index), span);
                 self.emit(Instruction::Jump(start), span);
+                self.patch(end);
+                for jump in finished.breaks {
+                    self.patch(jump);
+                }
             }
         }
         Ok(())
@@ -603,6 +678,10 @@ impl<'a> Compiler<'a> {
                 self.expression(value)?;
                 if let ExprKind::Member { object, name } = &target.kind {
                     self.member(object, name, target.span, true)?;
+                } else if let ExprKind::Index { object, index } = &target.kind {
+                    self.expression(object)?;
+                    self.expression(index)?;
+                    self.emit(Instruction::SetIndex, span);
                 } else {
                     let id = self.resolution(target)?;
                     self.emit(Instruction::Dup, span);
@@ -616,6 +695,10 @@ impl<'a> Compiler<'a> {
                         };
                     self.emit(instruction, span);
                 }
+            }
+            ExprKind::Call { callee, arguments } if self.is_len_builtin(callee) => {
+                self.expression(&arguments[0])?;
+                self.emit(Instruction::ArrayLen, span);
             }
             ExprKind::Call { callee, arguments } => {
                 self.expression(callee)?;
@@ -631,12 +714,21 @@ impl<'a> Compiler<'a> {
                     span,
                 );
             }
-            ExprKind::Index { .. } => {
-                return Err(error(
-                    "E2015",
-                    "la indexación todavía no está disponible",
-                    span,
-                ));
+            ExprKind::Index { object, index } => {
+                self.expression(object)?;
+                self.expression(index)?;
+                self.emit(Instruction::GetIndex, span);
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                for element in elements {
+                    self.expression(element)?;
+                }
+                self.emit(Instruction::NewArray(elements.len()), span);
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.expression(value)?;
+                self.expression(count)?;
+                self.emit(Instruction::RepeatArray, span);
             }
         }
         if let Some(ty) = self.semantic.coercions.get(&expr.id) {

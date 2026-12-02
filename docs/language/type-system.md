@@ -12,4 +12,15 @@ Precedencia, de mayor a menor: postfix, cast, unarios, potencia (asociativa a de
 
 La suma y resta son asociativas a izquierda: `a + b + c` forma `(a + b) + c`. `0.1dec + 0.2dec * 0.3dec` produce `0.16`; con paréntesis, `(0.1dec + 0.2dec) * 0.3dec` produce `0.09`.
 
+## Arreglos
+
+El tipo `[T]` es un arreglo de tamaño fijo cuyos elementos tienen tipo `T` (`[int]`, `[decimal]`, `[Producto]`, `[[int]]`). Se crea con un literal `[a, b, c]` (al menos un elemento; todos del mismo tipo, `E2018`) o con `[valor; n]`, donde `n` es `int` (`E2017`) y se evalúa una sola vez; en `[[0; 3]; 3]` las tres filas son el mismo arreglo. No existe el literal vacío `[]`: usa `[valor; 0]`.
+
+`a[i]` lee y `a[i] = v` escribe; el índice es `int` (`E2017`) y indexar algo que no es un arreglo es `E2016`. `len(a)` devuelve el tamaño como `int` y `each x in a { ... }` recorre los elementos (`x` es inmutable y `break`/`continue` funcionan). `len` queda reservado como builtin: declarar otro `len` es `E2001`. Pasar algo que no es un arreglo a `len` o a `each` es `E2019`.
+
+Los arreglos son referencias, como los objetos: `let mut b := a;` comparte el mismo arreglo, `==` y `!=` comparan identidad y pasar un arreglo a una función permite modificar sus elementos. Escribir en un elemento exige que la variable raíz sea `let mut` (o un campo `let mut`) y, si no, es `E2003`; los parámetros pueden escribir elementos aunque no puedan reasignarse. `print` y `to_string` no aceptan arreglos.
+
+En ejecución, un índice fuera de rango es `E4006`, un tamaño negativo en `[valor; n]` es `E4007` y superar `RuntimeLimits.array_length` (100 000 elementos por defecto) o `heap_objects` es `E5005`. Los arreglos cuentan como objetos del heap.
+
 `to_string(valor)` acepta `byte`, `short`, `int`, `long` y `decimal` y devuelve `str`. Los enteros se convierten directamente, sin cast a decimal ni pérdida de precisión; los decimales conservan su escala. Por ejemplo, `print(to_string(42));` imprime `42`. Se requiere exactamente un argumento; otros tipos no se aceptan. `print` sigue recibiendo `str`.
+

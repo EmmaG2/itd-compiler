@@ -271,3 +271,76 @@ fn lowers_mutation_short_circuit_loops_and_greater_equal_in_source_order() {
     );
     assert!(validate(&program).is_ok());
 }
+
+fn main_ops(source: &str) -> Vec<String> {
+    let result = compile_quadruples(source);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let program = result.program.expect("valid quadruples");
+    assert!(validate(&program).is_ok());
+    program.functions[0]
+        .code
+        .iter()
+        .map(|quad| {
+            format!("{:?}", quad.operation)
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn if_without_else_uses_one_label_and_no_jump() {
+    let ops = main_ops("let a: int := 1; if a > 0 { print(\"x\"); }");
+    assert_eq!(ops.iter().filter(|op| *op == "Label").count(), 1);
+    assert!(!ops.iter().any(|op| op == "Jump"));
+}
+
+#[test]
+fn if_branch_ending_in_return_skips_the_join_jump() {
+    let ops = main_ops(
+        "fn f(a: int) -> int { if a > 0 { return 1; } else { return 2; } } print(to_string(f(1)));",
+    );
+    assert!(!ops.iter().any(|op| op == "Jump"));
+}
+
+#[test]
+fn loop_break_leaves_no_unreachable_back_edge() {
+    let ops = main_ops("let mut i: int := 0; while i < 3 { i = i + 1; break; }");
+    assert!(
+        !ops.windows(2)
+            .any(|pair| pair[0] == "Jump" && pair[1] == "Jump")
+    );
+}
+
+#[test]
+fn short_circuit_uses_a_single_join_label() {
+    let ops = main_ops("let a: bool := true; let b: bool := false; let c: bool := a and b;");
+    assert_eq!(ops.iter().filter(|op| *op == "Label").count(), 1);
+    assert!(!ops.iter().any(|op| op == "Jump"));
+}
+
+#[test]
+fn every_arithmetic_comparison_and_unary_operation_is_lowered() {
+    let ops = main_ops(
+        "let a: int := 7; let b: int := 2; let t: bool := true; let r1 := a - b; let r2 := a * b; let r3 := a / b; let r4 := a % b; let r5 := a ** b; let r6 := -a; let r7 := not t; let r8 := a > b; let r9 := a != b;",
+    );
+    for expected in ["Sub", "Mul", "Div", "Mod", "Pow", "Neg", "Not", "Gt", "Ne"] {
+        assert!(ops.iter().any(|op| op == expected), "{expected}: {ops:?}");
+    }
+}
+
+#[test]
+fn optimizer_folds_constant_comparisons_and_not() {
+    let program = compile_quadruples("if 1 < 2 and not false { print(\"x\"); }")
+        .program
+        .expect("valid quadruples");
+    let optimized = compiler_core::quadruple_optimize::optimize(&program).expect("optimized");
+    assert!(
+        !optimized.functions[0]
+            .code
+            .iter()
+            .any(|quad| matches!(quad.operation, Operation::Lt { .. } | Operation::Not { .. }))
+    );
+}

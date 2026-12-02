@@ -45,7 +45,7 @@ fn documented_examples_match_their_outputs() {
             );
         }
     }
-    assert_eq!(count, 10);
+    assert_eq!(count, 12);
     let project = Project::open(root.join("invoice")).unwrap();
     let result = project.run("main", RuntimeLimits::default(), None);
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);

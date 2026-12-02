@@ -80,8 +80,8 @@ missing + true;
 let good := 3;
 ```
 
-Los diagnósticos incluyen el nombre inexistente y la indexación no disponible
-(`E2015`). El atributo `error` permite continuar sin contaminar `good`. Un error
+Los diagnósticos incluyen el nombre inexistente y la indexación de un valor que
+no es un arreglo (`E2016`). El atributo `error` permite continuar sin contaminar `good`. Un error
 normal del programa no implica necesariamente un evento `Recover`: este último
 corresponde a la recuperación de invariantes internas, identificadas con `E2099`.
 Los errores léxicos o sintácticos impiden iniciar el análisis semántico.

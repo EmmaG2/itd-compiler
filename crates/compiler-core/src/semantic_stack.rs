@@ -69,6 +69,7 @@ fn type_label(ty: &Type) -> String {
         Type::Char => "char",
         Type::Void => "void",
         Type::Function(_, _) => "function",
+        Type::Array(_) => "array",
         Type::Class(name) | Type::Trait(name) | Type::ClassObject(name) => name,
         Type::Error => "error",
     };

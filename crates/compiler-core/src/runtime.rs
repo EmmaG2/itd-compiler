@@ -13,6 +13,7 @@ pub struct RuntimeLimits {
     pub instructions: usize,
     pub call_depth: usize,
     pub heap_objects: usize,
+    pub array_length: usize,
     pub output_bytes: usize,
     pub wall_time_ms: u64,
 }
@@ -23,6 +24,7 @@ impl Default for RuntimeLimits {
             instructions: 1_000_000,
             call_depth: MAX_CALL_DEPTH,
             heap_objects: 10_000,
+            array_length: 100_000,
             output_bytes: 1_048_576,
             wall_time_ms: 2_000,
         }
@@ -39,6 +41,7 @@ pub enum Value {
     Str(String),
     Char(char),
     Object(usize),
+    Array(usize),
     Class(String),
     Function(usize),
     Native(String),
@@ -219,7 +222,7 @@ pub(crate) fn binary(
         }
         (Value::Str(left), Value::Str(right)) => compare(left, op, right, span),
         (Value::Char(left), Value::Char(right)) => compare(left, op, right, span),
-        (Value::Object(left), Value::Object(right))
+        (Value::Object(left), Value::Object(right)) | (Value::Array(left), Value::Array(right))
             if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) =>
         {
             compare(left, op, right, span)
@@ -333,6 +336,7 @@ fn compare<T: PartialEq + PartialOrd>(
 pub(crate) fn cast(value: Value, target: &Type, span: Span) -> Result<Value, Diagnostic> {
     match (value, target) {
         (value, Type::Error) => Ok(value),
+        (value @ Value::Array(_), Type::Array(_)) => Ok(value),
         (Value::Int(value), Type::Byte) => i8::try_from(value)
             .map(|value| Value::Int(i64::from(value)))
             .map_err(|_| precision(span)),
@@ -417,6 +421,7 @@ fn value_type(value: &Value) -> Type {
         Value::Str(_) => Type::Str,
         Value::Char(_) => Type::Char,
         Value::Object(_)
+        | Value::Array(_)
         | Value::Class(_)
         | Value::Function(_)
         | Value::Native(_)

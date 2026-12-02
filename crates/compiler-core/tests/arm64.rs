@@ -412,16 +412,16 @@ fn emitter_uses_fallthrough_aliases_minimal_frames_and_reachable_runtime_depende
         statics: vec![],
     };
     let assembly = emit_arm64(&leaf).expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     assert!(!main.contains("stp x29, x30"));
     assert!(!main.contains("sub sp, sp"));
-    assert!(!main.contains("b .L0_epilogue"));
+    assert!(!main.contains("b L0_epilogue"));
 
     let nonleaf = compile_quadruples("fn id(value: int) -> int { return value; } id(1);")
         .program
         .expect("valid IR");
     let assembly = emit_arm64(&nonleaf).expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     assert!(main.contains("stp x29, x30"));
     assert!(assembly.contains("ldp x29, x30, [sp], #16"));
 }
@@ -457,7 +457,7 @@ fn emitter_keeps_single_use_decimal_arithmetic_in_d16() {
     let result = compile_arm64("print(to_string((1dec + 2dec) * 3dec));");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     assert!(main.contains("\tfadd d16, d16, d17"));
     assert!(main.contains("\tfmul d16, d16, d17"));
     assert!(!main.contains("\tfadd d16, d16, d17\n\tstr d16, [sp,"));
@@ -481,7 +481,7 @@ fn emitter_preserves_decimal_format_program_and_uses_direct_operands() {
     let result = compile_arm64(DECIMAL_FORMAT_PROGRAM);
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
 
     assert!(assembly.contains("_itd_fmt_f: .asciz \"%g\""));
     // The full source exercises f64 operations without changing association;
@@ -498,7 +498,7 @@ fn emitter_keeps_scalar_temporaries_resident_until_their_last_use() {
     );
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     // The final scalar argument is preloaded before earlier argument lowering
     // can reuse d16/w9, and therefore never needs a temporary stack roundtrip.
     assert!(main.contains("fmov d0, d16"));
@@ -514,7 +514,7 @@ fn emitter_coalesces_linear_scalar_local_loads_and_copy_chains() {
     );
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
 
     // The right local feeds d16 and is copied to d17 only because the left
     // operand is materialized afterwards; the direct local-to-register path
@@ -532,7 +532,7 @@ fn emitter_spills_decimal_call_results_before_arithmetic() {
     );
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     assert!(main.contains("bl _itd_f1\n\tstr d0, [sp,"));
     assert!(main.contains("ldr d16, [sp,"));
 }
@@ -544,7 +544,7 @@ fn emitter_forwards_chained_decimal_call_results_without_spills() {
     );
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
     assert!(main.contains("bl _itd_f1\n\tbl _itd_f1"));
     assert!(!main.contains("str d0, [sp,"));
     assert!(!main.contains("ldr d0, [sp,"));
@@ -702,7 +702,7 @@ fn emitter_materializes_call_results_before_constructor_malloc() {
     let result = compile_arm64(CONSTRUCTOR_FORWARDING_PROGRAM);
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
 
     // Both forwarded function results receive a home before constructor
     // allocation, then reload into x1/d0 after `_malloc` clobbers x0/w0/d0.
@@ -722,7 +722,7 @@ fn emitter_forwards_owned_to_string_result_to_immediate_print_without_reload() {
     let result = compile_arm64("print(to_string(42));");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     let assembly = result.assembly.expect("assembly");
-    let main = assembly.split(".L0_epilogue:").next().expect("main body");
+    let main = assembly.split("L0_epilogue:").next().expect("main body");
 
     // The returned tagged pointer is first owned by its stack home, then x0 is
     // restored for the proven PARAM -> print edge rather than reloaded.
@@ -1022,4 +1022,201 @@ fn native_checked_integer_traps_exit_nonzero() {
         let (status, _) = run_native_result(source);
         assert!(!status.success(), "expected native trap: {source}");
     }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_matches_vm_outputs_for_integer_examples() {
+    let root =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/language/examples");
+    for name in [
+        "factorial",
+        "fibonacci",
+        "gcd",
+        "primes",
+        "expressions",
+        "arrays",
+        "array-basics",
+    ] {
+        let source = fs::read_to_string(root.join(format!("{name}.itd"))).expect("example source");
+        let expected = fs::read_to_string(root.join(format!("{name}.expected.txt")))
+            .expect("expected output")
+            .replace('\n', "");
+        assert_eq!(run_native(&source), expected, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_object_fields_use_per_class_offsets() {
+    assert_eq!(
+        run_native(
+            "class A { pub let mut a: int := 1; pub let mut b: int := 2; pub let mut c: int := 3; } class B { pub let mut v: int := 0; pub fn this(x: int) { this.v = x; } } let keep := A(); let p := B(7); let q := B(9); print(to_string(p.v)); print(to_string(q.v));",
+        ),
+        "79"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_large_i32_constants_assemble_everywhere() {
+    assert_eq!(
+        run_native(
+            "fn f() -> int { return 70000; } class S { pub static let mut t: int := 123457; } let n: int := 100000; print(to_string(n)); print(to_string(f())); print(to_string(S.t));",
+        ),
+        "10000070000123457"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_unreachable_string_local_does_not_break_return() {
+    assert_eq!(
+        run_native(
+            "fn f() -> int { if false { let s: str := \"x\"; print(s); } return 1; } print(to_string(f()));"
+        ),
+        "1"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_string_equality_compares_contents() {
+    assert_eq!(
+        run_native(
+            "if to_string(1) == \"1\" { print(\"eq\"); } if \"a\" != \"a\" { print(\"bad\"); } if \"a\" != \"b\" { print(\"ne\"); }",
+        ),
+        "eqne"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_field_initializer_short_circuit_with_constructor_parameters() {
+    assert_eq!(
+        run_native(
+            "class A { pub let ok: bool := true and false; pub let mut n: int := 0; pub fn this(v: int) { this.n = v; } } let a := A(5); print(to_string(a.ok)); print(to_string(a.n));",
+        ),
+        "false5"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_power_uses_square_and_multiply_and_still_traps() {
+    assert_eq!(
+        run_native(
+            "let b: int := 3; let e: int := 13; print(to_string(b ** e)); let z: int := 1; let big: int := 2147483647; print(to_string(z ** big));"
+        ),
+        "15943231"
+    );
+    let (status, _) =
+        run_native_result("let b: int := 3; let e: int := 25; print(to_string(b ** e));");
+    assert!(!status.success());
+}
+
+#[test]
+fn decimal_power_and_remainder_are_rejected_before_emission() {
+    for source in ["let x := 2dec ** 2dec;", "let x := 5dec % 2dec;"] {
+        assert!(
+            !compile_quadruples(source).diagnostics.is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn emitter_uses_private_labels_and_strcmp() {
+    let assembly = compile_arm64(
+        "let mut i: int := 0; while i < 2 { i = i + 1; } if \"a\" == \"b\" { print(\"x\"); }",
+    )
+    .assembly
+    .expect("assembly");
+    assert!(!assembly.contains(".L0_"));
+    assert!(assembly.contains("bl _strcmp"));
+}
+
+#[test]
+fn integer_compare_and_branch_are_fused() {
+    let assembly =
+        compile_arm64("let mut i: int := 0; while i < 3 { i = i + 1; } print(to_string(i));")
+            .assembly
+            .expect("assembly");
+    assert!(assembly.contains("b.ge L0_"));
+    assert!(!assembly.contains("cset w9, lt"));
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_arrays_support_literals_indices_len_and_each() {
+    assert_eq!(
+        run_native(
+            "let mut a: [int] := [4, 5, 6]; a[1] = 9; print(to_string(a[0])); print(to_string(a[1])); print(to_string(len(a))); let mut total := 0; each v in a { if v == 9 { continue; } total = total + v; } print(to_string(total)); let z: [int] := [7; 3]; print(to_string(z[2]));",
+        ),
+        "493107"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_arrays_pass_as_parameters_and_returns_with_decimal_and_bool_elements() {
+    assert_eq!(
+        run_native(
+            "fn make(n: int) -> [decimal] { return [1.5dec; n]; } fn bump(values: [decimal]) -> decimal { let mut total := 0dec; each v in values { total = total + v; } return total; } let mut flags := [false; 2]; flags[1] = true; if flags[1] { print(\"on\"); } if flags[0] { print(\"bad\"); } print(to_string(bump(make(3))));",
+        ),
+        "on4.5"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_array_break_stops_each_and_nested_loops_work() {
+    assert_eq!(
+        run_native(
+            "let nums := [1, 2, 3, 4]; each a in nums { if a == 3 { break; } each b in nums { if b > 2 { break; } print(to_string(a * b)); } }",
+        ),
+        "1224"
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Apple clang"]
+fn native_array_bounds_and_size_errors_trap() {
+    for source in [
+        "let a := [1, 2]; let i: int := 2; print(to_string(a[i]));",
+        "let a := [1, 2]; let i: int := 0 - 1; print(to_string(a[i]));",
+        "let mut a := [1, 2]; let i: int := 5; a[i] = 3;",
+        "let n: int := 0 - 1; let a := [0; n]; print(to_string(len(a)));",
+        "let n: int := 2147483647; let a := [0; n]; print(to_string(len(a)));",
+    ] {
+        let (status, _) = run_native_result(source);
+        assert!(!status.success(), "expected native trap: {source}");
+    }
+}
+
+#[test]
+fn native_arrays_reject_string_and_object_elements() {
+    for source in [
+        "let a: [str] := [\"x\"];",
+        "class Box { pub let v: int := 1; } let a := [Box()];",
+        "let a := [[1], [2]];",
+    ] {
+        let result = compile_arm64(source);
+        assert!(result.assembly.is_none(), "{source}");
+        assert!(!result.diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn array_quadruples_use_typed_array_operations() {
+    let program =
+        compile_quadruples("let mut a := [1, 2]; a[0] = 3; print(to_string(a[1] + len(a)));")
+            .program
+            .expect("IR");
+    assert!(compiler_core::quadruple::validate(&program).is_ok());
+    let ops = format!("{:?}", program.functions[0].code);
+    for expected in ["NewArray", "SetIndex", "GetIndex", "ArrayLen"] {
+        assert!(ops.contains(expected), "{expected}");
+    }
+    assert!(emit_arm64(&program).is_ok());
 }

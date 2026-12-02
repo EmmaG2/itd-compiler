@@ -8,8 +8,8 @@ use std::{
 use crate::{
     diagnostic::Diagnostic,
     quadruple::{
-        self, CallTarget, Function, FunctionId, Operand, Operation, QuadrupleProgram, Temporary,
-        ValueType,
+        self, CallTarget, FieldId, Function, FunctionId, Operand, Operation, QuadrupleProgram,
+        Temporary, ValueType,
     },
     source::{SourceId, Span},
 };
@@ -102,6 +102,9 @@ fn reachability(program: &QuadrupleProgram) -> Reachability {
                 | Operation::Mod { .. }
                 | Operation::Pow { .. }
                 | Operation::Neg { .. }
+                | Operation::NewArray { .. }
+                | Operation::GetIndex { .. }
+                | Operation::SetIndex { .. }
                 | Operation::Trap(_) => traps = true,
                 _ => {}
             }
@@ -154,6 +157,14 @@ fn operation_operands(operation: &Operation) -> Vec<Operand> {
             receiver: operand, ..
         } => vec![*operand],
         Operation::SetField { owner, value, .. } => vec![*owner, *value],
+        Operation::NewArray { len, fill, .. } => vec![*len, *fill],
+        Operation::GetIndex { array, index, .. } => vec![*array, *index],
+        Operation::SetIndex {
+            array,
+            index,
+            value,
+        } => vec![*array, *index, *value],
+        Operation::ArrayLen { array, .. } => vec![*array],
         Operation::Call {
             target: CallTarget::BoundMethod(temporary),
             ..
@@ -245,7 +256,16 @@ impl Emitter<'_> {
                 }
             }
         }
+        let mut fused = false;
         for (offset, quad) in function.code.iter().enumerate() {
+            if fused {
+                fused = false;
+                continue;
+            }
+            if self.fused_branch(id, function, &layout, offset) {
+                fused = true;
+                continue;
+            }
             let falls_into_epilogue = function.code[offset + 1..]
                 .iter()
                 .all(|next| matches!(next.operation, Operation::Label(_)));
@@ -258,7 +278,7 @@ impl Emitter<'_> {
                 falls_into_epilogue,
             )?;
         }
-        writeln!(self.output, ".L{}_epilogue:", id.0).unwrap();
+        writeln!(self.output, "L{}_epilogue:", id.0).unwrap();
         // Cleanup may reach libc through _free. Preserve f64 returns in a
         // dedicated frame slot rather than relying on caller-saved d registers.
         if let Some(offset) = layout.return_spill {
@@ -394,7 +414,7 @@ impl Emitter<'_> {
                 self.w(right, layout);
                 self.output.push_str("\tmov w10, w9\n");
                 self.w(left, layout);
-                self.output.push_str("\ttbnz w10, #31, _itd_trap\n\tmov w11, #1\n2:\n\tcbz w10, 3f\n\tmul w12, w11, w9\n\tsmull x13, w11, w9\n\tcmp x13, w12, sxtw\n\tb.ne _itd_trap\n\tmov w11, w12\n\tsub w10, w10, #1\n\tb 2b\n3:\n");
+                self.output.push_str("\ttbz w10, #31, 4f\n\tb _itd_trap\n4:\n\tmov w11, #1\n2:\n\tcbz w10, 3f\n\ttbz w10, #0, 5f\n\tmul w12, w11, w9\n\tsmull x13, w11, w9\n\tcmp x13, w12, sxtw\n\tb.ne _itd_trap\n\tmov w11, w12\n5:\n\tlsr w10, w10, #1\n\tcbz w10, 3f\n\tmul w12, w9, w9\n\tsmull x13, w9, w9\n\tcmp x13, w12, sxtw\n\tb.ne _itd_trap\n\tmov w9, w12\n\tb 2b\n3:\n");
                 if !keep_scalar_result(function, offset, *result) {
                     self.store_w(layout.temp(*result), "w11");
                 }
@@ -500,11 +520,11 @@ impl Emitter<'_> {
                     self.store_d(layout.temp(*result), "d16");
                 }
             }
-            Label(label) => writeln!(self.output, ".L{}_{}:", id.0, label.0).unwrap(),
-            Jump(label) => writeln!(self.output, "\tb .L{}_{}", id.0, label.0).unwrap(),
+            Label(label) => writeln!(self.output, "L{}_{}:", id.0, label.0).unwrap(),
+            Jump(label) => writeln!(self.output, "\tb L{}_{}", id.0, label.0).unwrap(),
             JumpIfFalse { condition, target } => {
                 self.w(condition, layout);
-                writeln!(self.output, "\tcbz w9, .L{}_{}", id.0, target.0).unwrap();
+                writeln!(self.output, "\tcbz w9, L{}_{}", id.0, target.0).unwrap();
             }
             Param { .. } => {}
             Call {
@@ -533,7 +553,7 @@ impl Emitter<'_> {
                     }
                 }
                 if !falls_into_epilogue {
-                    writeln!(self.output, "\tb .L{}_epilogue", id.0).unwrap();
+                    writeln!(self.output, "\tb L{}_epilogue", id.0).unwrap();
                 }
             }
             GetField {
@@ -542,7 +562,8 @@ impl Emitter<'_> {
                 result,
             } => {
                 self.x(owner, layout);
-                self.load_x("x9", field.0 * 8, "x9");
+                let offset = self.field_offset(*field);
+                self.load_x("x9", offset, "x9");
                 if matches!(result.ty, ValueType::I32 | ValueType::Bool) {
                     self.store_w(layout.temp(*result), "w9");
                 } else if result.ty == ValueType::Str {
@@ -564,7 +585,70 @@ impl Emitter<'_> {
                     self.output.push_str("\tmov x10, x9\n");
                 }
                 self.x(owner, layout);
-                self.store_at("x9", field.0 * 8, "x10");
+                let offset = self.field_offset(*field);
+                self.store_at("x9", offset, "x10");
+            }
+            NewArray { len, fill, result } => {
+                self.w(len, layout);
+                self.output.push_str(
+                    "\tcmp w9, #0\n\tb.lt _itd_trap\n\tmovz w10, #0x1000, lsl #16\n\tcmp w9, w10\n\tb.hi _itd_trap\n\tlsl x0, x9, #3\n\tadd x0, x0, #8\n\tbl _malloc\n\tcbz x0, _itd_trap\n\tmov x11, x0\n",
+                );
+                if fill.ty() == ValueType::F64 {
+                    self.d(fill, layout);
+                    self.output.push_str("\tfmov x10, d16\n");
+                } else {
+                    self.x(fill, layout);
+                    self.output.push_str("\tmov x10, x9\n");
+                }
+                self.w(len, layout);
+                self.output.push_str(
+                    "\tstr x9, [x11]\n\tadd x12, x11, #8\n\tcbz x9, 3f\n2:\n\tstr x10, [x12], #8\n\tsubs x9, x9, #1\n\tb.ne 2b\n3:\n",
+                );
+                self.store_x(layout.temp(*result), "x11");
+            }
+            GetIndex {
+                array,
+                index,
+                result,
+            } => {
+                self.w(index, layout);
+                self.output.push_str("\tsxtw x10, w9\n");
+                self.x(array, layout);
+                self.output.push_str(
+                    "\tldr x11, [x9]\n\tcmp x10, x11\n\tb.hs _itd_trap\n\tadd x9, x9, x10, lsl #3\n",
+                );
+                if matches!(result.ty, ValueType::I32 | ValueType::Bool) {
+                    self.memory("ldr", "w9", "x9", 8, 4);
+                    self.store_w(layout.temp(*result), "w9");
+                } else {
+                    self.load_x("x9", 8, "x9");
+                    self.store_x(layout.temp(*result), "x9");
+                }
+            }
+            SetIndex {
+                array,
+                index,
+                value,
+            } => {
+                if value.ty() == ValueType::F64 {
+                    self.d(value, layout);
+                    self.output.push_str("\tfmov x11, d16\n");
+                } else {
+                    self.x(value, layout);
+                    self.output.push_str("\tmov x11, x9\n");
+                }
+                self.w(index, layout);
+                self.output.push_str("\tsxtw x10, w9\n");
+                self.x(array, layout);
+                self.output.push_str(
+                    "\tldr x12, [x9]\n\tcmp x10, x12\n\tb.hs _itd_trap\n\tadd x9, x9, x10, lsl #3\n",
+                );
+                self.store_at("x9", 8, "x11");
+            }
+            ArrayLen { array, result } => {
+                self.x(array, layout);
+                self.output.push_str("\tldr x9, [x9]\n");
+                self.store_w(layout.temp(*result), "w9");
             }
             GetStatic { static_, result } => {
                 writeln!(
@@ -618,7 +702,7 @@ impl Emitter<'_> {
             Halt => {
                 self.output.push_str("\tmov w0, #0\n");
                 if !falls_into_epilogue {
-                    writeln!(self.output, "\tb .L{}_epilogue", id.0).unwrap();
+                    writeln!(self.output, "\tb L{}_epilogue", id.0).unwrap();
                 }
             }
             Trap(_) => self.output.push_str("\tb _itd_trap\n"),
@@ -886,6 +970,69 @@ impl Emitter<'_> {
         }
         Ok(())
     }
+    fn fused_branch(
+        &mut self,
+        id: FunctionId,
+        function: &Function,
+        layout: &Layout,
+        offset: usize,
+    ) -> bool {
+        let (left, right, result, inverse) = match &function.code[offset].operation {
+            Operation::Eq {
+                left,
+                right,
+                result,
+            } => (left, right, result, "ne"),
+            Operation::Ne {
+                left,
+                right,
+                result,
+            } => (left, right, result, "eq"),
+            Operation::Lt {
+                left,
+                right,
+                result,
+            } => (left, right, result, "ge"),
+            Operation::Le {
+                left,
+                right,
+                result,
+            } => (left, right, result, "gt"),
+            Operation::Gt {
+                left,
+                right,
+                result,
+            } => (left, right, result, "le"),
+            _ => return false,
+        };
+        if !matches!(left.ty(), ValueType::I32 | ValueType::Bool) {
+            return false;
+        }
+        let Some(Operation::JumpIfFalse {
+            condition: Operand::Temporary(condition),
+            target,
+        }) = function.code.get(offset + 1).map(|quad| &quad.operation)
+        else {
+            return false;
+        };
+        let uses = function
+            .code
+            .iter()
+            .flat_map(|quad| temporary_uses(&quad.operation))
+            .filter(|temporary| temporary == result)
+            .count();
+        if condition != result || uses != 1 {
+            return false;
+        }
+        self.i32_binary_operands(function, offset, left, right, layout);
+        writeln!(
+            self.output,
+            "\tcmp w9, w10\n\tb.{inverse} L{}_{}",
+            id.0, target.0
+        )
+        .unwrap();
+        true
+    }
     fn compare(
         &mut self,
         function: &Function,
@@ -908,6 +1055,11 @@ impl Emitter<'_> {
         } else if matches!(left.ty(), ValueType::I32 | ValueType::Bool) {
             self.i32_binary_operands(function, offset, left, right, layout);
             self.output.push_str("\tcmp w9, w10\n");
+        } else if left.ty() == ValueType::Str {
+            self.x_into(right, layout, "x10");
+            self.x_into(left, layout, "x9");
+            self.output
+                .push_str("\tand x0, x9, #-3\n\tand x1, x10, #-3\n\tbl _strcmp\n\tcmp w0, #0\n");
         } else {
             self.x_into(right, layout, "x10");
             self.x_into(left, layout, "x9");
@@ -926,7 +1078,7 @@ impl Emitter<'_> {
     fn x_into(&mut self, operand: &Operand, layout: &Layout, out: &str) {
         let word = out.strip_prefix('x').expect("integer register");
         match operand {
-            Operand::I32(v) => writeln!(self.output, "\tmov w{word}, #{v}").unwrap(),
+            Operand::I32(v) => self.mov_i32(&format!("w{word}"), *v),
             Operand::Bool(v) => writeln!(self.output, "\tmov w{word}, #{}", u8::from(*v)).unwrap(),
             Operand::String(id) => writeln!(
                 self.output,
@@ -1136,6 +1288,15 @@ impl Emitter<'_> {
     }
     fn load_w(&mut self, offset: usize, out: &str) {
         self.memory("ldr", out, "sp", offset, 4);
+    }
+    fn field_offset(&self, field: FieldId) -> usize {
+        let owner = self.program.fields[field.0].owner;
+        let position = self.program.classes[owner.0]
+            .fields
+            .iter()
+            .position(|candidate| *candidate == field)
+            .expect("field belongs to its owner class");
+        position * 8
     }
     fn mov_i32(&mut self, register: &str, value: i32) {
         let bits = value as u32;
@@ -1795,16 +1956,19 @@ impl Layout {
         .then(|| allocate_slot(&mut cursor, 8, 8, function.span))
         .transpose()?;
         let frame = align_up(cursor, 16, function.span)?;
-        let needs_frame_record = function
-            .signature
-            .parameters
-            .iter()
-            .any(|parameter| parameter.ty == ValueType::Str)
+        let needs_frame_record = !string_slots.is_empty()
+            || function
+                .signature
+                .parameters
+                .iter()
+                .any(|parameter| parameter.ty == ValueType::Str)
             || function.code.iter().any(|quad| {
-                matches!(quad.operation, Operation::Call { .. })
-                    || operation_operands(&quad.operation)
-                        .iter()
-                        .any(|operand| operand.ty() == ValueType::Str)
+                matches!(
+                    quad.operation,
+                    Operation::Call { .. } | Operation::NewArray { .. }
+                ) || operation_operands(&quad.operation)
+                    .iter()
+                    .any(|operand| operand.ty() == ValueType::Str)
                     || temporary_defs(&quad.operation)
                         .iter()
                         .any(|temporary| temporary.ty == ValueType::Str)
@@ -1982,7 +2146,10 @@ fn temporary_defs(operation: &Operation) -> Vec<Temporary> {
         | Operation::I32ToF64 { result, .. }
         | Operation::GetField { result, .. }
         | Operation::GetStatic { result, .. }
-        | Operation::BindMethod { result, .. } => vec![*result],
+        | Operation::BindMethod { result, .. }
+        | Operation::NewArray { result, .. }
+        | Operation::GetIndex { result, .. }
+        | Operation::ArrayLen { result, .. } => vec![*result],
         Operation::Call {
             result: Some(result),
             ..
@@ -2012,7 +2179,7 @@ fn slot_requirements(ty: ValueType) -> (usize, usize) {
     match ty {
         ValueType::I32 | ValueType::Bool => (4, 4),
         ValueType::BoundMethod(_) => (16, 8),
-        ValueType::F64 | ValueType::Str | ValueType::Object(_) => (8, 8),
+        ValueType::F64 | ValueType::Str | ValueType::Object(_) | ValueType::Array(_) => (8, 8),
         ValueType::Void => (0, 1),
     }
 }

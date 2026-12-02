@@ -876,3 +876,28 @@ fn supports_declared_runtime_call_without_the_vm() {
     });
     assert!(validate(&ir).is_ok());
 }
+
+#[test]
+fn rejects_orphan_params_and_void_parameters() {
+    let orphan = function(vec![
+        quad(Operation::Param {
+            call: CallSiteId(0),
+            index: 0,
+            value: Operand::I32(1),
+        }),
+        quad(Operation::Halt),
+    ]);
+    assert_eq!(
+        validate(&program(orphan, vec![])).unwrap_err().code,
+        "E7001"
+    );
+    let mut void_parameter = program(function(vec![quad(Operation::Halt)]), vec![]);
+    void_parameter.functions.push(Function {
+        name: "f".into(),
+        signature: signature(vec![ValueType::Void], ValueType::Void),
+        locals: Vec::new(),
+        code: vec![quad(Operation::Return(None))],
+        span: span(),
+    });
+    assert_eq!(validate(&void_parameter).unwrap_err().code, "E7001");
+}

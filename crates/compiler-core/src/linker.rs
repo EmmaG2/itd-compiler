@@ -130,6 +130,19 @@ impl Rewrite<'_> {
         format!("{}::{name}", self.module)
     }
     fn ty(&self, ty: &mut TypeName) {
+        if let Some(inner) = ty
+            .name
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+        {
+            let mut element = TypeName {
+                name: inner.to_owned(),
+                span: ty.span,
+            };
+            self.ty(&mut element);
+            ty.name = format!("[{}]", element.name);
+            return;
+        }
         if self.semantic.classes.contains_key(&ty.name)
             || self.semantic.traits.contains_key(&ty.name)
         {
@@ -226,6 +239,10 @@ impl Rewrite<'_> {
                 self.expr(condition);
                 self.statement(body);
             }
+            Stmt::Each { iterable, body, .. } => {
+                self.expr(iterable);
+                self.statement(body);
+            }
             Stmt::Return { value: Some(v), .. } => self.expr(v),
             Stmt::Expression { expression, .. } => self.expr(expression),
             _ => {}
@@ -260,6 +277,15 @@ impl Rewrite<'_> {
                 ExprKind::Index { object, index } => {
                     self.expr(object);
                     self.expr(index);
+                }
+                ExprKind::ArrayLiteral { elements } => {
+                    for element in elements {
+                        self.expr(element);
+                    }
+                }
+                ExprKind::ArrayRepeat { value, count } => {
+                    self.expr(value);
+                    self.expr(count);
                 }
                 ExprKind::Cast {
                     expression,

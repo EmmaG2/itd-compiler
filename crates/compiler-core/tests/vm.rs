@@ -109,10 +109,109 @@ fn scopes_calls_methods_and_composition() {
 }
 
 #[test]
-fn rejects_unimplemented_indexing_before_execution() {
+fn rejects_indexing_a_value_that_is_not_an_array() {
     let result = run("let text := \"abc\"; text[0];");
-    assert_eq!(result.diagnostics[0].code, "E2015");
+    assert_eq!(result.diagnostics[0].code, "E2016");
     assert!(result.output.is_empty());
+}
+
+#[test]
+fn arrays_support_literals_indices_len_and_aliasing() {
+    check(
+        "let mut a: [int] := [1, 2, 3]; let mut b := a; b[1] = 9; print(to_string(a[1])); print(to_string(len(a))); if a == b { print(\"same\"); } let z := [0; 4]; print(to_string(len(z)));",
+        "9\n3\nsame\n4\n",
+    );
+}
+
+#[test]
+fn arrays_hold_decimals_bools_and_objects() {
+    check(
+        "class Box { pub let v: int := 5; } let d: [decimal] := [1.5dec, 2.5dec]; print(to_string(d[0] + d[1])); let mut f := [false; 2]; f[1] = true; if f[1] { print(\"yes\"); } let boxes := [Box(), Box()]; print(to_string(boxes[1].v)); let grid := [[1, 2], [3, 4]]; print(to_string(grid[1][0]));",
+        "4.0\nyes\n5\n3\n",
+    );
+}
+
+#[test]
+fn each_visits_elements_and_honors_break_and_continue() {
+    check(
+        "let values := [1, 2, 3, 4, 5]; let mut total := 0; each v in values { if v == 2 { continue; } if v == 5 { break; } total = total + v; } print(to_string(total)); each a in [1, 2] { each b in [10, 20] { print(to_string(a * b)); } }",
+        "8\n10\n20\n20\n40\n",
+    );
+}
+
+#[test]
+fn array_runtime_errors_use_dedicated_codes() {
+    for (source, code) in [
+        ("let a := [1, 2]; a[2];", "E4006"),
+        ("let a := [1, 2]; let i := 0 - 1; a[i];", "E4006"),
+        ("let n := 0 - 1; let a := [0; n];", "E4007"),
+    ] {
+        let result = run(source);
+        assert_eq!(result.diagnostics[0].code, code, "{source}");
+        #[cfg(feature = "reference-interpreter")]
+        {
+            let analysis = compiler_core::analyze(source);
+            let reference = compiler_core::runtime::execute_reference(
+                &analysis.program,
+                analysis.semantic.as_ref().unwrap(),
+            );
+            assert_eq!(reference.diagnostics[0].code, code, "{source}");
+        }
+    }
+}
+
+#[test]
+fn array_semantic_errors_are_reported() {
+    for (source, code) in [
+        ("let a := [1, 2]; a[0] = 3;", "E2003"),
+        ("let mut a := [1, 2]; a[true];", "E2017"),
+        ("let mut a := [1, true];", "E2018"),
+        ("let n := 1; each v in n { }", "E2019"),
+        ("let n := 1; len(n);", "E2019"),
+        ("let mut a := [1, 2]; a[0] = \"x\";", "E2005"),
+        ("let a := [1; true];", "E2017"),
+    ] {
+        let analysis = analyze(source);
+        let semantic = analysis.semantic.expect("semantic result");
+        assert!(
+            semantic.diagnostics.iter().any(|d| d.code == code),
+            "{source}: {:?}",
+            semantic.diagnostics
+        );
+    }
+}
+
+#[test]
+fn array_limits_report_object_and_length_errors() {
+    let limited = RuntimeLimits {
+        array_length: 10,
+        ..RuntimeLimits::default()
+    };
+    let result = run_with_options("let a := [0; 11];", limited, None);
+    assert_eq!(result.diagnostics[0].code, "E5005");
+    let objects = RuntimeLimits {
+        heap_objects: 1,
+        ..RuntimeLimits::default()
+    };
+    let result = run_with_options("let a := [1]; let b := [2];", objects, None);
+    assert_eq!(result.diagnostics[0].code, "E5005");
+}
+
+#[test]
+fn validator_rejects_array_instructions_without_operands() {
+    for instruction in [
+        Instruction::GetIndex,
+        Instruction::SetIndex,
+        Instruction::ArrayLen,
+        Instruction::RepeatArray,
+        Instruction::NewArray(2),
+    ] {
+        let analysis = analyze("fn value() -> int { return 1; } value();");
+        let mut chunk =
+            compile(&analysis.program, analysis.semantic.as_ref().unwrap()).expect("chunk");
+        chunk.functions[0].code[0] = instruction;
+        assert_eq!(validate(&chunk).unwrap_err().code, "E5002");
+    }
 }
 
 #[test]
@@ -229,4 +328,14 @@ fn rejects_forged_allocation_sizes() {
     let mut forged = chunk;
     forged.functions[0].locals = usize::MAX;
     assert_eq!(validate(&forged).unwrap_err().code, "E5002");
+}
+
+#[test]
+fn arrays_work_in_fields_functions_nested_stores_and_reserved_len() {
+    check(
+        "class Bag { pub let mut items: [int] := [1, 2, 3]; pub fn first() -> int { return this.items[0]; } } fn fill(target: [int]) { each i in [0, 1] { target[i] = 8; } } let bag := Bag(); bag.items[0] = 5; print(to_string(bag.first())); let mut grid := [[1, 2], [3, 4]]; grid[1][0] = 7; print(to_string(grid[1][0])); let mut shared := [0, 0, 0]; fill(shared); print(to_string(shared[1]));",
+        "5\n7\n8\n",
+    );
+    let result = run("fn len(x: int) -> int { return x; }");
+    assert_eq!(result.diagnostics[0].code, "E2001");
 }

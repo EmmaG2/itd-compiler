@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, process::ExitCode};
 use compiler_core::compile_arm64;
 
 const SOURCE: &str = include_str!("../../../docs/language/examples/arm64-optimization.itd");
-const OPERATION_VARIANT_CONTRACT: usize = 30;
+const OPERATION_VARIANT_CONTRACT: usize = 34;
 
 #[derive(Default)]
 struct FunctionMetrics {
@@ -139,6 +139,6 @@ fn main() -> ExitCode {
     println!("--- assembly ---");
     print!("{assembly}");
 
-    debug_assert_eq!(OPERATION_VARIANT_CONTRACT, 30);
+    debug_assert_eq!(OPERATION_VARIANT_CONTRACT, 34);
     ExitCode::SUCCESS
 }

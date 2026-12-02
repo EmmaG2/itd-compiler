@@ -1,0 +1,48 @@
+fn sum(values: [int]) -> int {
+    let mut total := 0;
+    each value in values {
+        total = total + value;
+    }
+    return total;
+}
+
+fn largest(values: [int]) -> int {
+    let mut best := values[0];
+    let mut index := 1;
+    while index < len(values) {
+        if values[index] > best {
+            best = values[index];
+        }
+        index = index + 1;
+    }
+    return best;
+}
+
+let mut numbers: [int] := [7, 3, 9, 1, 5];
+print(to_string(sum(numbers)));
+print(to_string(largest(numbers)));
+
+let mut pass := 0;
+while pass < len(numbers) - 1 {
+    let mut index := 0;
+    while index < len(numbers) - 1 - pass {
+        if numbers[index] > numbers[index + 1] {
+            let held := numbers[index];
+            numbers[index] = numbers[index + 1];
+            numbers[index + 1] = held;
+        }
+        index = index + 1;
+    }
+    pass = pass + 1;
+}
+each value in numbers {
+    print(to_string(value));
+}
+
+let mut buckets: [int] := [0; 3];
+each value in numbers {
+    buckets[value % 3] = buckets[value % 3] + 1;
+}
+print(to_string(buckets[0]));
+print(to_string(buckets[1]));
+print(to_string(buckets[2]));

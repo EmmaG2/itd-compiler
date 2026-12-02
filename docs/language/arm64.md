@@ -15,7 +15,7 @@ No ejecuta el ensamblador desde la aplicación. La acción **Generar ARM64** sol
 2. Escribí o cargá un programa y elegí **Generar ARM64**.
 3. Abrí la pestaña **Cuádruplos y ARM64**.
 
-La tabla es la IR **antes de optimizar**, con operación, dos argumentos, resultado, función, tipo y ubicación fuente. El bloque de ensamblador es el resultado **optimizado**. Por ejemplo, `2 + 3 * 4` puede reducirse a una constante, y una rama estáticamente inalcanzable no aporta funciones, cadenas ni código alcanzable al ensamblador. La inspección está limitada a 20 000 filas; no es una interfaz para compilar ni ejecutar binarios.
+La tabla es la IR **antes de optimizar**, con operación, dos argumentos, resultado, función, tipo y ubicación fuente. El bloque de ensamblador es el resultado **optimizado**. Por ejemplo, `2 + 3 * 4` puede reducirse a una constante, y una rama estáticamente inalcanzable no aporta funciones, cadenas ni código alcanzable al ensamblador. Las filas usan nombres legibles (funciones, clases, `Clase.campo`, cadenas entre comillas, `t1…`, `v0…` para variables locales) y las columnas del PDF: `SET_FIELD valor | Clase.campo | objeto`, `GET_STATIC Clase | Clase.estático | t`, `PARAM valor | índice`, `CALL destino | n.º de argumentos | t`; lecturas y escrituras de locales se muestran como `COPY`. La inspección está limitada a 20 000 filas; no es una interfaz para compilar ni ejecutar binarios.
 
 La API del núcleo ofrece:
 
@@ -29,9 +29,9 @@ No hay un comando de línea de comandos para emitir fuente a ARM64. Usá la UI o
 
 La IR nativa admite `int` como `i32` con signo y `decimal` como `f64` IEEE-754. Esto diverge deliberadamente de la VM, que conserva enteros `i64` y `decimal` exacto de base 10. Por eso resultados, precisión, NaN y límites pueden diferir; el backend no promete equivalencia total con la VM.
 
-`byte`, `short`, `long`, `float` y `double` no están soportados por este backend. Tampoco se convierten silenciosamente a un tipo nativo compatible: el lowering los rechaza con un diagnóstico. Para `i32`, suma, resta, multiplicación, negación, división, módulo y potencia verifican overflow cuando corresponde. La división y el módulo verifican divisor distinto de cero; la potencia entera rechaza exponentes negativos y desborda mediante un trap nativo. Las comprobaciones dinámicas producen una salida no nula del programa nativo, no un diagnóstico de la UI después de ejecutarlo.
+`byte`, `short`, `long`, `float` y `double` no están soportados por este backend. Tampoco se convierten silenciosamente a un tipo nativo compatible: el lowering los rechaza con un diagnóstico. Para `i32`, suma, resta, multiplicación, negación, división, módulo y potencia verifican overflow cuando corresponde. La división y el módulo verifican divisor distinto de cero; la potencia entera usa cuadrado y multiplicación (tiempo logarítmico en el exponente), rechaza exponentes negativos y desborda mediante un trap nativo. Las comprobaciones dinámicas producen una salida no nula del programa nativo, no un diagnóstico de la UI después de ejecutarlo.
 
-`decimal` usa `f64` para suma, resta, multiplicación, división, comparaciones y conversión desde `int`. La implementación no admite `POW` ni `MOD` decimal en el emisor, y los rechaza. Las cadenas que contienen NUL también se rechazan antes de emitir, porque el runtime nativo las representa como cadenas C terminadas en NUL.
+`decimal` usa `f64` para suma, resta, multiplicación, división, comparaciones y conversión desde `int`. La implementación no admite `POW` ni `MOD` decimal: el lowering los rechaza con `E7101` y el emisor repite el rechazo para IR construida a mano. Las cadenas que contienen NUL también se rechazan antes de emitir, porque el runtime nativo las representa como cadenas C terminadas en NUL.
 
 ## Ejemplos pequeños
 
@@ -72,9 +72,19 @@ Un `BoundMethod` puede vivir en una variable local y llamarse, como `let read :=
 
 Los objetos nativos se reservan con `malloc`; sus campos son slots de ocho bytes y los estáticos se emiten en datos. El runtime incorporado solo cubre las rutas nativas alcanzables de `print` y `to_string` para `i32`, `f64`, `bool` y `str`. Estas son propiedades de la implementación actual, no una garantía de heap mínimo global ni de soporte exhaustivo de las características del lenguaje.
 
+## Arreglos nativos
+
+Un arreglo nativo es un bloque de `malloc` con la longitud (8 bytes) seguida de un slot de 8 bytes por elemento; la variable guarda el puntero y se pasa como argumento o retorno entero/puntero. Solo se admiten elementos `int`, `decimal` y `bool` y no se anidan: `[str]`, `[Clase]` y `[[int]]` se rechazan con `E7101` porque el runtime nativo no tiene destructores. Los arreglos, como los objetos, no se liberan.
+
+`NewArray` hace trap si el tamaño es negativo o mayor que 2^28 y si `malloc` falla; `GetIndex`/`SetIndex` comparan el índice, extendido con signo, contra la longitud como entero sin signo, de modo que un índice negativo o fuera de rango termina en `_itd_trap` (salida no nula). La VM, en cambio, distingue `E4006`/`E4007`. `len` lee la longitud almacenada y `each` evalúa el arreglo una vez.
+
 ## Propiedad de cadenas nativas
 
 Las literales y el resultado de `to_string(bool)` son prestados y estáticos. `to_string(i32)` y `to_string(f64)` reservan un búfer de 64 bytes: verifican `malloc` y el resultado de `snprintf`, y hacen trap si la conversión no cabe o falla. El formato decimal continúa siendo `%g`, cuyo valor predeterminado imprime seis cifras significativas; no es una representación decimal exacta ni conserva ceros finales. Cambiar esa precisión sería una propuesta semántica separada, no un ajuste incidental del backend.
+
+La igualdad `==`/`!=` entre `str` compara contenido mediante `strcmp` tras quitar la etiqueta de propiedad; no compara punteros. `print(bool)` imprime `1`/`0` (formato `%d`), mientras que `to_string(bool)` produce `true`/`false`.
+
+Los campos de objetos se direccionan por su posición dentro de la clase propietaria (ocho bytes por campo), de modo que el tamaño reservado por `malloc` coincide con los desplazamientos usados. Las etiquetas internas usan el prefijo privado `L` de Mach-O. Las comparaciones `i32`/`bool` seguidas de `JUMP_IF_FALSE` con un único uso se fusionan en `cmp` + `b.<condición inversa>`.
 
 `print` no agrega un salto de línea. Para `str`, el runtime pasa el dato a `printf` mediante el formato `%s`; por eso llamadas consecutivas concatenan su salida. El programa decimal `0.1dec`, `0.2dec` y `0.3dec` con las tres expresiones de aceptación imprime exactamente `0.60.160.09` bajo `%g`.
 

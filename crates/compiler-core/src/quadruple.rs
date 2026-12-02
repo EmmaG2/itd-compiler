@@ -37,6 +37,35 @@ pub struct Temporary {
     pub ty: ValueType,
 }
 
+/// Native arrays hold 8-byte slots of a scalar element; strings and objects
+/// are excluded because the native runtime has no destructor for them.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ArrayElement {
+    I32,
+    F64,
+    Bool,
+}
+
+impl ArrayElement {
+    #[must_use]
+    pub fn value_type(self) -> ValueType {
+        match self {
+            Self::I32 => ValueType::I32,
+            Self::F64 => ValueType::F64,
+            Self::Bool => ValueType::Bool,
+        }
+    }
+
+    #[must_use]
+    pub fn zero(self) -> Operand {
+        match self {
+            Self::I32 => Operand::I32(0),
+            Self::F64 => Operand::F64(0.0),
+            Self::Bool => Operand::Bool(false),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ValueType {
     I32,
@@ -45,10 +74,19 @@ pub enum ValueType {
     Str,
     Object(ClassId),
     BoundMethod(FunctionId),
+    Array(ArrayElement),
     Void,
 }
 
 impl ValueType {
+    #[must_use]
+    pub fn array_element(self) -> Option<ArrayElement> {
+        match self {
+            Self::Array(element) => Some(element),
+            _ => None,
+        }
+    }
+
     fn is_numeric(self) -> bool {
         matches!(self, Self::I32 | Self::F64)
     }
@@ -279,6 +317,25 @@ pub enum Operation {
         method: FunctionId,
         result: Temporary,
     },
+    NewArray {
+        len: Operand,
+        fill: Operand,
+        result: Temporary,
+    },
+    GetIndex {
+        array: Operand,
+        index: Operand,
+        result: Temporary,
+    },
+    SetIndex {
+        array: Operand,
+        index: Operand,
+        value: Operand,
+    },
+    ArrayLen {
+        array: Operand,
+        result: Temporary,
+    },
     Halt,
     Trap(Diagnostic),
 }
@@ -336,6 +393,16 @@ fn validate_declarations(program: &QuadrupleProgram, fallback: Span) -> Result<(
             }
         }
     }
+    for field in &program.fields {
+        if field.ty == ValueType::Void || !valid_type(program, field.ty) {
+            return Err(invalid(field.span));
+        }
+    }
+    for static_ in &program.statics {
+        if static_.ty == ValueType::Void || !valid_type(program, static_.ty) {
+            return Err(invalid(static_.span));
+        }
+    }
     for function in &program.functions {
         validate_signature(program, &function.signature, function.span)?;
     }
@@ -372,7 +439,9 @@ fn validate_signature(
             .iter()
             .enumerate()
             .any(|(index, parameter)| {
-                parameter.index != index || !valid_type(program, parameter.ty)
+                parameter.index != index
+                    || parameter.ty == ValueType::Void
+                    || !valid_type(program, parameter.ty)
             })
     {
         return Err(invalid(span));
@@ -384,6 +453,7 @@ fn valid_type(program: &QuadrupleProgram, ty: ValueType) -> bool {
     match ty {
         ValueType::Object(class) => class.0 < program.classes.len(),
         ValueType::BoundMethod(function) => function.0 < program.functions.len(),
+        ValueType::Array(_) => true,
         ValueType::I32 | ValueType::F64 | ValueType::Bool | ValueType::Str | ValueType::Void => {
             true
         }
@@ -397,6 +467,21 @@ fn validate_function(
 ) -> Result<(), Diagnostic> {
     if function.code.is_empty() {
         return Err(invalid(function.span));
+    }
+    let mut call_sites = BTreeSet::new();
+    for quad in &function.code {
+        if let Operation::Call { call, .. } = quad.operation
+            && !call_sites.insert(call)
+        {
+            return Err(invalid(quad.span));
+        }
+    }
+    for quad in &function.code {
+        if let Operation::Param { call, .. } = quad.operation
+            && !call_sites.contains(&call)
+        {
+            return Err(invalid(quad.span));
+        }
     }
     let labels = labels(function)?;
     let local_types = local_types(program, function)?;
@@ -590,6 +675,32 @@ fn validate_operations(
                 method,
                 result,
             } => validate_bind_method(program, *receiver, *method, *result)?,
+            Operation::NewArray { len, fill, result }
+                if len.ty() == ValueType::I32
+                    && result
+                        .ty
+                        .array_element()
+                        .is_some_and(|element| element.value_type() == fill.ty()) => {}
+            Operation::GetIndex {
+                array,
+                index,
+                result,
+            } if index.ty() == ValueType::I32
+                && array
+                    .ty()
+                    .array_element()
+                    .is_some_and(|element| element.value_type() == result.ty) => {}
+            Operation::SetIndex {
+                array,
+                index,
+                value,
+            } if index.ty() == ValueType::I32
+                && array
+                    .ty()
+                    .array_element()
+                    .is_some_and(|element| element.value_type() == value.ty()) => {}
+            Operation::ArrayLen { array, result }
+                if array.ty().array_element().is_some() && result.ty == ValueType::I32 => {}
             _ => return Err(invalid(quadruple.span)),
         }
     }
@@ -921,6 +1032,14 @@ fn operands(operation: &Operation) -> Vec<Operand> {
         Operation::SetField { owner, value, .. } => vec![*owner, *value],
         Operation::SetStatic { value, .. } => vec![*value],
         Operation::BindMethod { receiver, .. } => vec![*receiver],
+        Operation::NewArray { len, fill, .. } => vec![*len, *fill],
+        Operation::GetIndex { array, index, .. } => vec![*array, *index],
+        Operation::SetIndex {
+            array,
+            index,
+            value,
+        } => vec![*array, *index, *value],
+        Operation::ArrayLen { array, .. } => vec![*array],
         Operation::Call {
             target: CallTarget::BoundMethod(method),
             ..
@@ -949,7 +1068,10 @@ fn results(operation: &Operation) -> Vec<Temporary> {
         | Operation::I32ToF64 { result, .. }
         | Operation::GetField { result, .. }
         | Operation::GetStatic { result, .. }
-        | Operation::BindMethod { result, .. } => vec![*result],
+        | Operation::BindMethod { result, .. }
+        | Operation::NewArray { result, .. }
+        | Operation::GetIndex { result, .. }
+        | Operation::ArrayLen { result, .. } => vec![*result],
         Operation::Call {
             result: Some(result),
             ..

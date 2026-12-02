@@ -70,7 +70,7 @@ Los ejemplos de sintaxis están en [`docs/language/examples`](docs/language/exam
 
 ## Ejemplos e inspección
 
-El catálogo de la app carga diez programas con salida esperada: algoritmos, cuentas, inventario, composición y traits. Los archivos viven en `docs/language/examples`; la carpeta `invoice` demuestra ejecución entre módulos.
+El catálogo de la app carga doce programas con salida esperada: algoritmos, cuentas, inventario, composición y traits. Los archivos viven en `docs/language/examples`; la carpeta `invoice` demuestra ejecución entre módulos.
 
 **Analizar** muestra AST y bytecode; **Ejecutar** usa la VM de pila. El apartado **AST** ofrece dos pestañas: **Sintáctico** (estructura del programa) y **Semántico** (estructura con tipos, símbolos resueltos y nodos de conversión implícita). Ambos árboles permiten ampliar la vista y seleccionar nodos para navegar al código.
 
