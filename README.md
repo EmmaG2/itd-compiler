@@ -2,33 +2,50 @@
 
 Compilador ITD en Rust con aplicación de escritorio Tauri 2, Svelte 5 y TypeScript. No requiere Java.
 
-## Requisitos
+## Primera ejecución
 
-Instala [Nix](https://nixos.org/download/) y las [dependencias del sistema de Tauri 2](https://v2.tauri.app/start/prerequisites/). El archivo [`shell.nix`](shell.nix) declara Rust, Node.js, pnpm y GNU Make para el proyecto.
+### macOS
 
-## Cargar el entorno Nix
+1. Instala las herramientas de línea de comandos de Xcode:
 
-Desde la raíz del repositorio, ejecuta:
+   ```sh
+   xcode-select --install
+   ```
 
-```sh
-nix-shell
-```
+2. Instala [Nix](https://nixos.org/download/). El archivo [`shell.nix`](shell.nix) declara Rust, Node.js, pnpm y GNU Make, así que no necesitas instalarlos por separado.
+3. Desde la raíz del repositorio, abre el entorno, instala las dependencias y abre la aplicación:
 
-Nix detecta `shell.nix` y abre un shell con las herramientas necesarias. Mantén esa terminal abierta mientras trabajas. Para ejecutar una única tarea sin entrar al shell interactivo:
+   ```sh
+   nix-shell
+   make install
+   make dev
+   ```
 
-```sh
-nix-shell --run 'make check'
-```
+Mantén abierta la terminal de `nix-shell` mientras trabajas. Para ejecutar una sola tarea sin entrar al shell interactivo, usa `nix-shell --run 'make check'`. La primera compilación de Rust tarda varios minutos; las siguientes son incrementales.
 
-## Inicio rápido
+### Windows
 
-```sh
-nix-shell
-make install
-make dev
-```
+Nix no funciona de forma nativa en Windows, así que las herramientas se instalan a mano:
 
-`make install` instala las dependencias bloqueadas en `pnpm-lock.yaml` y `make dev` abre la aplicación Tauri.
+1. Instala [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) con la carga de trabajo **Desarrollo para el escritorio con C++**.
+2. Comprueba que tienes [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). Windows 10 y 11 ya lo incluyen.
+3. Instala Rust con [rustup](https://rustup.rs/) y la toolchain MSVC predeterminada. El archivo `rust-toolchain.toml` selecciona la versión estable.
+4. Instala [Node.js](https://nodejs.org/) 22 o 24 y activa pnpm desde PowerShell:
+
+   ```powershell
+   corepack enable
+   ```
+
+5. Desde la raíz del repositorio, instala las dependencias y abre la aplicación:
+
+   ```powershell
+   pnpm install --frozen-lockfile
+   pnpm tauri dev
+   ```
+
+Windows no trae `make`. Usa los comandos de `pnpm` y `cargo` equivalentes a cada objetivo del [`Makefile`](Makefile), o instala GNU Make (por ejemplo, `winget install GnuWin32.Make`) para usar la tabla siguiente. Las pruebas `make test-arm64` solo funcionan en Apple Silicon.
+
+Más detalles en las [dependencias del sistema de Tauri 2](https://v2.tauri.app/start/prerequisites/).
 
 ## Comandos disponibles
 
